@@ -2,8 +2,10 @@
 
 One daemon worker sends one message at a time (signal-cli is fragile: never two sends
 in flight). A message is retried until signal-cli accepts it (sent), refuses it for a
-reason retrying cannot fix (failed), or 15 min pass since the worker first took it up
-(failed, reason "expired"); then the worker moves on to the next one.
+reason retrying cannot fix (failed), or 15 min pass since it was queued (failed, reason
+"expired"); then the worker moves on to the next one. A send whose outcome is unknown
+(e.g. a timeout after the request reached signal-cli, which may still deliver it) is
+tried at most once more, so a slow mesh never turns into a resend loop.
 
 Queue and message-id memory are in-memory only: mesh stays stateless across restarts.
 """
@@ -16,14 +18,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("mesh.outbound")
 
-STALLED_AFTER_SECONDS = 60  # push "stalled" once a message is still unsent this long after its first attempt
+STALLED_AFTER_SECONDS = 60  # push "stalled" once the message in progress is this long past its enqueue
 GIVE_UP_AFTER_SECONDS = 15 * 60  # then "failed" with reason "expired"
-RETRY_DELAYS_SECONDS = (5, 10, 20, 30)  # transient failures; the last delay repeats
+RETRY_DELAYS_SECONDS = (5, 10, 20, 30)  # between attempts; the last delay repeats
+MAX_UNKNOWN_OUTCOMES = 2  # the second send with an unknown outcome fails with reason "send_timeout"
 NOT_READY_POLL_SECONDS = 1  # while signal-cli is down, check again this often
 DEDUPE_TTL_SECONDS = 24 * 3600  # a message_id seen this recently is a duplicate
 DEDUPE_MAX_IDS = 10_000
 
 # send_fn(item) -> ("sent", signal_timestamp, "") | ("transient", None, reason) | ("failed", None, reason)
+#                | ("unknown", None, reason)  -- request reached signal-cli but no answer: it may still be sent
 SendFn = Callable[[Dict[str, Any]], Tuple[str, Optional[int], str]]
 # notify_fn(item, state, extra) with state "stalled" | "sent" | "failed"
 NotifyFn = Callable[[Dict[str, Any], str, Dict[str, Any]], None]
@@ -48,7 +52,7 @@ class OutboundQueue:
         self._clock = clock
         self._stop = threading.Event()
         self._sleep = sleep if sleep is not None else self._stop.wait
-        self._queue: "queue.Queue[Any]" = queue.Queue()
+        self._queue: "queue.Queue[Any]" = queue.Queue()  # (enqueued_at, item) or _STOP
         self._cond = threading.Condition()  # guards _seen and _pending; notified when an item finishes
         self._seen: "OrderedDict[str, float]" = OrderedDict()  # message_id -> enqueue time, oldest first
         self._pending: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()  # queued + in progress, FIFO
@@ -73,7 +77,7 @@ class OutboundQueue:
             if len(self._seen) > DEDUPE_MAX_IDS:
                 self._seen.popitem(last=False)
             self._pending[message_id] = item
-            self._queue.put(item)
+            self._queue.put((now, item))
         return True
 
     def start(self, send_fn: SendFn, notify_fn: NotifyFn, is_ready: Callable[[], bool]) -> None:
@@ -112,25 +116,29 @@ class OutboundQueue:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            item = self._queue.get()
-            if item is _STOP or self._stop.is_set():
+            entry = self._queue.get()
+            if entry is _STOP or self._stop.is_set():
                 break
-            if self._deliver(item):
+            enqueued_at, item = entry
+            if self._deliver(item, enqueued_at):
                 with self._cond:
                     self._pending.pop(item["message_id"], None)
                     self._cond.notify_all()
         logger.info("Outbound sender stopped", extra={"action": "outbound_stop"})
 
-    def _deliver(self, item: Dict[str, Any]) -> bool:
-        """Try one message until sent, failed or expired (True), or until stop() (False)."""
+    def _deliver(self, item: Dict[str, Any], enqueued_at: float) -> bool:
+        """Try one message until sent, failed or expired (True), or until stop() (False).
+
+        The stalled and expiry clocks run from enqueue time: waiting behind other messages counts.
+        """
         message_id = item["message_id"]
-        first_attempt = self._clock()
-        next_try = first_attempt
+        next_try = enqueued_at
         stalled = False
         attempts = 0
+        unknowns = 0
         while not self._stop.is_set():
             now = self._clock()
-            age = now - first_attempt
+            age = now - enqueued_at
             if age >= GIVE_UP_AFTER_SECONDS:
                 logger.warning("Outbound message expired unsent", extra={
                     "message_id": message_id,
@@ -143,7 +151,7 @@ class OutboundQueue:
                 stalled = True
                 self._notify(item, "stalled", {})
             if now < next_try:
-                deadline = first_attempt + (GIVE_UP_AFTER_SECONDS if stalled else STALLED_AFTER_SECONDS)
+                deadline = enqueued_at + (GIVE_UP_AFTER_SECONDS if stalled else STALLED_AFTER_SECONDS)
                 self._sleep(min(next_try, deadline) - now)
                 continue
             if not self._ready():
@@ -158,9 +166,22 @@ class OutboundQueue:
             if state == "failed":
                 self._notify(item, "failed", {"reason": reason})
                 return True
+            if state == "unknown":
+                # signal-cli may still deliver the earlier request: never resend blindly more than once
+                unknowns += 1
+                if unknowns >= MAX_UNKNOWN_OUTCOMES:
+                    logger.warning("Outbound send outcome unknown again, giving up", extra={
+                        "message_id": message_id,
+                        "reason": reason,
+                        "attempts": attempts,
+                        "action": "outbound_send_timeout",
+                    })
+                    self._notify(item, "failed", {"reason": "send_timeout"})
+                    return True
             delay = RETRY_DELAYS_SECONDS[min(attempts, len(RETRY_DELAYS_SECONDS)) - 1]
-            logger.warning("Outbound send not accepted, will retry", extra={
+            logger.warning("Outbound send not confirmed, will retry", extra={
                 "message_id": message_id,
+                "state": state,
                 "reason": reason,
                 "attempts": attempts,
                 "delay_seconds": delay,
@@ -173,19 +194,23 @@ class OutboundQueue:
         try:
             return bool(self._is_ready())
         except Exception as exc:  # noqa: BLE001 - never let a callback kill the sender
-            logger.error("Outbound readiness check failed", extra={"error": str(exc), "action": "outbound_ready_error"})
+            logger.error("Outbound readiness check failed", extra={
+                "error_type": type(exc).__name__,
+                "action": "outbound_ready_error",
+            })
             return False
 
     def _send(self, item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
         try:
             return self._send_fn(item)
-        except Exception as exc:  # noqa: BLE001 - an unexpected error counts as transient
+        except Exception as exc:  # noqa: BLE001 - it may have been raised after the send: outcome unknown
+            # Exception text is not logged: it can carry signal-cli stderr (phone numbers)
             logger.error("Outbound send raised", extra={
                 "message_id": item["message_id"],
-                "error": str(exc),
+                "error_type": type(exc).__name__,
                 "action": "outbound_send_error",
             })
-            return ("transient", None, "exception")
+            return ("unknown", None, "exception")
 
     def _notify(self, item: Dict[str, Any], state: str, extra: Dict[str, Any]) -> None:
         try:
@@ -194,6 +219,6 @@ class OutboundQueue:
             logger.error("Outbound state notify failed", extra={
                 "message_id": item["message_id"],
                 "state": state,
-                "error": str(exc),
+                "error_type": type(exc).__name__,
                 "action": "outbound_notify_error",
             })
