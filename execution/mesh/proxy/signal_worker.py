@@ -927,24 +927,58 @@ _SEND_FAILED_RPC_CODES = frozenset({-1, -4, -32600, -32601, -32602})
 _SEND_FAILED_RESULT_TYPES = frozenset({"UNREGISTERED_FAILURE", "IDENTITY_FAILURE", "PROOF_REQUIRED_FAILURE"})
 
 
+def _classify_send_exception(exc: Exception) -> Tuple[str, str]:
+    """Classify an exception from _rpc.call("send") by whether the request reached signal-cli.
+
+    Before the write nothing was sent, so a retry is safe ("transient"). After the write
+    signal-cli may still deliver the message ("unknown"). Anything not recognised as
+    before-the-write counts as after it. Only jsonrpc_stdio's fixed message head is
+    inspected, never the stderr text it appends.
+    """
+    if isinstance(exc.__cause__ or exc.__context__, BrokenPipeError):
+        return ("transient", "write_failed")  # stdin closed: the request never got through
+    if isinstance(exc, ValueError):
+        return ("transient", "write_failed")  # write to an already closed stdin
+    if isinstance(exc, RuntimeError):
+        head = str(exc).split(". stderr:", 1)[0]
+        if head.endswith("(pre-send)"):
+            return ("transient", "not_running")
+        if head.startswith("Timeout waiting for JSON-RPC response"):
+            return ("unknown", "timeout")
+        if "stdout closed" in head:
+            return ("unknown", "closed")
+        if head.endswith("(wait)"):
+            return ("unknown", "exited")
+    return ("unknown", "unexpected")
+
+
 def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
     """Send one queued outbound message via signal-cli (called only by the outbound worker).
 
-    Returns ("sent", signal_timestamp, ""), ("transient", None, reason) or ("failed", None, reason).
+    Returns ("sent", signal_timestamp, ""), ("transient", None, reason), ("failed", None, reason)
+    or ("unknown", None, reason) when the request reached signal-cli but no answer came back.
     """
     message_id = item["message_id"]
 
     # Send via signal-cli
     with _rpc_lock:
+        if _config_state.is_kill_switch_active():
+            logger.warning("Kill switch active - not sending queued message", extra={
+                "message_id": message_id, "action": "message_blocked", "reason": "kill_switch",
+            })
+            return ("failed", None, "kill_switch_active")
         if _rpc is None:
             return ("transient", None, "rpc_not_ready")
         try:
             result = _rpc.call("send", item["payload"], timeout=30.0)
         except Exception as exc:
+            state, category = _classify_send_exception(exc)
+            # Exception text is not logged: it carries signal-cli stderr (may hold phone numbers)
             logger.error("Signal send failed", extra={
-                "error": str(exc), "message_id": message_id, "action": "send_failed",
+                "error_type": type(exc).__name__, "category": category, "state": state,
+                "message_id": message_id, "action": "send_failed",
             })
-            return ("transient", None, "exception")
+            return (state, None, category)
 
     if "error" in result:
         error = result["error"]
