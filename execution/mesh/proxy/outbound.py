@@ -1,0 +1,199 @@
+"""Outbound message queue: accept Joi's messages at once, send them in the background.
+
+One daemon worker sends one message at a time (signal-cli is fragile: never two sends
+in flight). A message is retried until signal-cli accepts it (sent), refuses it for a
+reason retrying cannot fix (failed), or 15 min pass since the worker first took it up
+(failed, reason "expired"); then the worker moves on to the next one.
+
+Queue and message-id memory are in-memory only: mesh stays stateless across restarts.
+"""
+import logging
+import queue
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("mesh.outbound")
+
+STALLED_AFTER_SECONDS = 60  # push "stalled" once a message is still unsent this long after its first attempt
+GIVE_UP_AFTER_SECONDS = 15 * 60  # then "failed" with reason "expired"
+RETRY_DELAYS_SECONDS = (5, 10, 20, 30)  # transient failures; the last delay repeats
+NOT_READY_POLL_SECONDS = 1  # while signal-cli is down, check again this often
+DEDUPE_TTL_SECONDS = 24 * 3600  # a message_id seen this recently is a duplicate
+DEDUPE_MAX_IDS = 10_000
+
+# send_fn(item) -> ("sent", signal_timestamp, "") | ("transient", None, reason) | ("failed", None, reason)
+SendFn = Callable[[Dict[str, Any]], Tuple[str, Optional[int], str]]
+# notify_fn(item, state, extra) with state "stalled" | "sent" | "failed"
+NotifyFn = Callable[[Dict[str, Any], str, Dict[str, Any]], None]
+
+_STOP = object()  # wakes the worker when stop() is called
+
+
+class OutboundQueue:
+    """FIFO of outbound messages with a single background sender.
+
+    item = {"message_id": str, "conversation_id": str, "recipient_id": str, "payload": dict}
+
+    `clock` and `sleep` are injectable for tests; by default the worker sleeps on its
+    stop event so stop() interrupts a retry wait. drain() always waits in real time.
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Optional[Callable[[float], Any]] = None,
+    ):
+        self._clock = clock
+        self._stop = threading.Event()
+        self._sleep = sleep if sleep is not None else self._stop.wait
+        self._queue: "queue.Queue[Any]" = queue.Queue()
+        self._cond = threading.Condition()  # guards _seen and _pending; notified when an item finishes
+        self._seen: "OrderedDict[str, float]" = OrderedDict()  # message_id -> enqueue time, oldest first
+        self._pending: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()  # queued + in progress, FIFO
+        self._thread: Optional[threading.Thread] = None
+        self._send_fn: Optional[SendFn] = None
+        self._notify_fn: Optional[NotifyFn] = None
+        self._is_ready: Optional[Callable[[], bool]] = None
+
+    def enqueue(self, item: Dict[str, Any]) -> bool:
+        """Queue a message. False if its message_id was seen in the last 24 h (not queued again)."""
+        message_id = item["message_id"]
+        with self._cond:
+            now = self._clock()
+            while self._seen:
+                oldest_id, seen_at = next(iter(self._seen.items()))
+                if now - seen_at < DEDUPE_TTL_SECONDS:
+                    break
+                del self._seen[oldest_id]
+            if message_id in self._seen or message_id in self._pending:
+                return False
+            self._seen[message_id] = now
+            if len(self._seen) > DEDUPE_MAX_IDS:
+                self._seen.popitem(last=False)
+            self._pending[message_id] = item
+            self._queue.put(item)
+        return True
+
+    def start(self, send_fn: SendFn, notify_fn: NotifyFn, is_ready: Callable[[], bool]) -> None:
+        """Start the single sender thread."""
+        if self._thread is not None:
+            raise RuntimeError("OutboundQueue already started")
+        self._send_fn = send_fn
+        self._notify_fn = notify_fn
+        self._is_ready = is_ready
+        self._thread = threading.Thread(target=self._run, name="outbound-sender", daemon=True)
+        self._thread.start()
+        logger.info("Outbound sender started", extra={"action": "outbound_start"})
+
+    def pending_ids(self) -> List[str]:
+        """Ids not yet finished: the one in progress plus everything queued, in order."""
+        with self._cond:
+            return list(self._pending)
+
+    def drain(self, timeout: float) -> List[str]:
+        """Wait until every message is finished or `timeout` seconds pass; return the ids still unsent."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            return list(self._pending)
+
+    def stop(self) -> None:
+        """Stop the worker after its current step; an unfinished message stays pending."""
+        self._stop.set()
+        self._queue.put(_STOP)
+
+    # --- worker ---
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            item = self._queue.get()
+            if item is _STOP or self._stop.is_set():
+                break
+            if self._deliver(item):
+                with self._cond:
+                    self._pending.pop(item["message_id"], None)
+                    self._cond.notify_all()
+        logger.info("Outbound sender stopped", extra={"action": "outbound_stop"})
+
+    def _deliver(self, item: Dict[str, Any]) -> bool:
+        """Try one message until sent, failed or expired (True), or until stop() (False)."""
+        message_id = item["message_id"]
+        first_attempt = self._clock()
+        next_try = first_attempt
+        stalled = False
+        attempts = 0
+        while not self._stop.is_set():
+            now = self._clock()
+            age = now - first_attempt
+            if age >= GIVE_UP_AFTER_SECONDS:
+                logger.warning("Outbound message expired unsent", extra={
+                    "message_id": message_id,
+                    "attempts": attempts,
+                    "action": "outbound_expired",
+                })
+                self._notify(item, "failed", {"reason": "expired"})
+                return True
+            if not stalled and age >= STALLED_AFTER_SECONDS:
+                stalled = True
+                self._notify(item, "stalled", {})
+            if now < next_try:
+                deadline = first_attempt + (GIVE_UP_AFTER_SECONDS if stalled else STALLED_AFTER_SECONDS)
+                self._sleep(min(next_try, deadline) - now)
+                continue
+            if not self._ready():
+                next_try = now + NOT_READY_POLL_SECONDS
+                continue
+
+            attempts += 1
+            state, signal_timestamp, reason = self._send(item)
+            if state == "sent":
+                self._notify(item, "sent", {"signal_timestamp": signal_timestamp})
+                return True
+            if state == "failed":
+                self._notify(item, "failed", {"reason": reason})
+                return True
+            delay = RETRY_DELAYS_SECONDS[min(attempts, len(RETRY_DELAYS_SECONDS)) - 1]
+            logger.warning("Outbound send not accepted, will retry", extra={
+                "message_id": message_id,
+                "reason": reason,
+                "attempts": attempts,
+                "delay_seconds": delay,
+                "action": "outbound_retry",
+            })
+            next_try = self._clock() + delay
+        return False
+
+    def _ready(self) -> bool:
+        try:
+            return bool(self._is_ready())
+        except Exception as exc:  # noqa: BLE001 - never let a callback kill the sender
+            logger.error("Outbound readiness check failed", extra={"error": str(exc), "action": "outbound_ready_error"})
+            return False
+
+    def _send(self, item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
+        try:
+            return self._send_fn(item)
+        except Exception as exc:  # noqa: BLE001 - an unexpected error counts as transient
+            logger.error("Outbound send raised", extra={
+                "message_id": item["message_id"],
+                "error": str(exc),
+                "action": "outbound_send_error",
+            })
+            return ("transient", None, "exception")
+
+    def _notify(self, item: Dict[str, Any], state: str, extra: Dict[str, Any]) -> None:
+        try:
+            self._notify_fn(item, state, extra)
+        except Exception as exc:  # noqa: BLE001 - never let a callback kill the sender
+            logger.error("Outbound state notify failed", extra={
+                "message_id": item["message_id"],
+                "state": state,
+                "error": str(exc),
+                "action": "outbound_notify_error",
+            })

@@ -27,6 +27,7 @@ from hmac_auth import (
     DEFAULT_TIMESTAMP_TOLERANCE_MS,
 )
 from jsonrpc_stdio import JsonRpcStdioClient
+from outbound import OutboundQueue
 from policy import MeshPolicy
 
 
@@ -505,6 +506,12 @@ WATCHDOG_TIMEOUT_SECONDS = 10  # Health check timeout
 MAX_RESTART_ATTEMPTS = 5  # Max restarts before giving up
 RESTART_COOLDOWN_SECONDS = 30  # Wait between restart attempts
 
+# Outbound: Joi's messages are accepted at once (202) and sent one at a time in the background
+_outbound_queue = OutboundQueue()
+_shutting_down = threading.Event()  # set on shutdown: new outbound messages are refused
+_outbound_epoch: str = uuid.uuid4().hex  # identifies this queue's lifetime; returned with every 202
+MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
+
 
 def _start_signal_cli() -> JsonRpcStdioClient:
     """Start signal-cli subprocess and return RPC client."""
@@ -913,10 +920,93 @@ def get_group_members():
     return jsonify({"status": "ok", "data": result})
 
 
+# signal-cli JSON-RPC error codes that retrying cannot fix: user error, untrusted key,
+# invalid request, method not found, invalid params. Every other code is retried.
+_SEND_FAILED_RPC_CODES = frozenset({-1, -4, -32600, -32601, -32602})
+# Per-recipient send results that retrying cannot fix
+_SEND_FAILED_RESULT_TYPES = frozenset({"UNREGISTERED_FAILURE", "IDENTITY_FAILURE", "PROOF_REQUIRED_FAILURE"})
+
+
+def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
+    """Send one queued outbound message via signal-cli (called only by the outbound worker).
+
+    Returns ("sent", signal_timestamp, ""), ("transient", None, reason) or ("failed", None, reason).
+    """
+    message_id = item["message_id"]
+
+    # Send via signal-cli
+    with _rpc_lock:
+        if _rpc is None:
+            return ("transient", None, "rpc_not_ready")
+        try:
+            result = _rpc.call("send", item["payload"], timeout=30.0)
+        except Exception as exc:
+            logger.error("Signal send failed", extra={
+                "error": str(exc), "message_id": message_id, "action": "send_failed",
+            })
+            return ("transient", None, "exception")
+
+    if "error" in result:
+        error = result["error"]
+        code = error.get("code") if isinstance(error, dict) else None
+        state = "failed" if code in _SEND_FAILED_RPC_CODES else "transient"
+        logger.warning("Signal send error", extra={
+            "code": code, "state": state, "message_id": message_id, "action": "send_failed",
+        })
+        return (state, None, f"rpc_error_{code}")
+
+    # Extract timestamp from result
+    sent_at = None
+    res = result.get("result")
+    if isinstance(res, dict):
+        sent_at = res.get("timestamp")
+    elif isinstance(res, list) and res and isinstance(res[0], dict):
+        sent_at = res[0].get("timestamp")
+
+    # Per-recipient outcome: SUCCESS for anyone means Signal took it (never send it again)
+    recipient_results = res.get("results") if isinstance(res, dict) else None
+    if isinstance(recipient_results, list) and recipient_results:
+        types = [r.get("type") if isinstance(r, dict) else None for r in recipient_results]
+        if "SUCCESS" not in types:
+            state = "failed" if all(t in _SEND_FAILED_RESULT_TYPES for t in types) else "transient"
+            reason = ",".join(sorted({str(t).lower() for t in types}))
+            logger.warning("Signal send accepted by no recipient", extra={
+                "result_types": reason, "state": state, "message_id": message_id, "action": "send_failed",
+            })
+            return (state, None, reason)
+
+    # Track for delivery confirmation
+    recipient_id = item["recipient_id"]
+    if sent_at:
+        _delivery_tracker.register_sent(sent_at, recipient_id, message_id)
+
+    is_group = "groupId" in item["payload"]
+    recipient_display = _redact_pii(recipient_id, "group") if is_group else _redact_pii(recipient_id, "phone")
+    logger.info("Sent message", extra={
+        "recipient": recipient_display,
+        "timestamp": sent_at,
+        "message_id": message_id,
+        "action": "message_sent"
+    })
+    return ("sent", sent_at, "")
+
+
+def _log_outbound_state(item: Dict[str, Any], state: str, extra: Dict[str, Any]) -> None:
+    """Outbound state hook: log sent / stalled / failed."""
+    logger.info("Outbound message state", extra={
+        "message_id": item["message_id"], "state": state, **extra, "action": "outbound_state",
+    })
+
+
 @flask_app.route("/api/v1/message/outbound", methods=["POST"])
 def send_outbound():
-    """Handle outbound messages from Joi."""
-    global _rpc, _account
+    """Accept an outbound message from Joi into the queue; the outbound worker sends it."""
+    if _shutting_down.is_set():
+        logger.warning("Shutting down - refusing outbound message", extra={
+            "action": "message_blocked",
+            "reason": "shutting_down"
+        })
+        return jsonify({"status": "error", "error": "shutting_down"}), 503
 
     # Check kill switch - block all message sending when active
     if _config_state.is_kill_switch_active():
@@ -957,48 +1047,32 @@ def send_outbound():
     else:
         payload["recipients"] = [transport_id]
 
-    # Send via signal-cli
-    with _rpc_lock:
-        if _rpc is None:
-            return jsonify({"status": "error", "error": "rpc_not_ready"}), 503
-        try:
-            result = _rpc.call("send", payload, timeout=30.0)
-        except Exception as exc:
-            logger.error("Signal send failed", extra={"error": str(exc), "action": "send_failed"})
-            return jsonify({"status": "error", "error": "send_failed"}), 500
+    # Joi's id for this message (a retry after a lost answer reuses it); mesh makes one if absent
+    message_id = data.get("message_id")
+    if message_id is None:
+        message_id = uuid.uuid4().hex
+    elif not isinstance(message_id, str) or not 0 < len(message_id) <= MAX_OUTBOUND_MESSAGE_ID_LENGTH:
+        return jsonify({"status": "error", "error": "invalid_message_id"}), 400
 
-    if "error" in result:
-        logger.warning("Signal send error", extra={"error": str(result["error"]), "action": "send_failed"})
-        return jsonify({"status": "error", "error": "send_failed"}), 500
-
-    # Extract timestamp from result
-    sent_at = None
-    res = result.get("result")
-    if isinstance(res, dict):
-        sent_at = res.get("timestamp")
-    elif isinstance(res, list) and res:
-        sent_at = res[0].get("timestamp")
-
-    # Track for delivery confirmation
-    if sent_at:
-        recipient_id = group_id if target == "group" else transport_id
-        _delivery_tracker.register_sent(sent_at, recipient_id)
-
-    recipient_display = _redact_pii(transport_id, "phone") if transport_id else _redact_pii(group_id, "group")
-    logger.info("Sent message", extra={
-        "recipient": recipient_display,
-        "timestamp": sent_at,
-        "action": "message_sent"
-    })
-    return jsonify({
-        "status": "ok",
-        "data": {
-            "message_id": str(sent_at) if sent_at else None,
-            "transport": "signal",
-            "sent_at": sent_at,
-            "delivered": False,  # Will be updated async via receipts
-        }
-    })
+    recipient_id = group_id if target == "group" else transport_id
+    recipient_display = _redact_pii(group_id, "group") if target == "group" else _redact_pii(transport_id, "phone")
+    if _outbound_queue.enqueue({
+        "message_id": message_id,
+        "conversation_id": recipient_id,
+        "recipient_id": recipient_id,
+        "payload": payload,
+    }):
+        logger.info("Queued message", extra={
+            "recipient": recipient_display,
+            "message_id": message_id,
+            "action": "message_queued"
+        })
+    else:
+        logger.info("Duplicate outbound message ignored", extra={
+            "message_id": message_id,
+            "action": "message_duplicate"
+        })
+    return jsonify({"status": "queued", "data": {"message_id": message_id, "epoch": _outbound_epoch}}), 202
 
 
 @flask_app.route("/api/v1/typing", methods=["POST"])
@@ -1547,6 +1621,13 @@ def main() -> None:
         logger.info("HMAC authentication enabled")
     else:
         logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
+
+    # Start the outbound sender (one send at a time; waits while signal-cli is down)
+    _outbound_queue.start(
+        send_fn=_send_queued_item,
+        notify_fn=_log_outbound_state,
+        is_ready=lambda: _rpc_healthy and _rpc is not None,
+    )
 
     # Start HTTP server in background thread
     http_thread = threading.Thread(target=run_http_server, args=(http_port, settings.bind_host), daemon=True)
