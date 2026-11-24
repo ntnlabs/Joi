@@ -336,6 +336,42 @@ def forward_typing(sender: str, conversation_id: str) -> None:
         logger.debug("Typing forward failed (non-critical)", extra={"error": str(e)})
 
 
+def post_to_joi(path: str, payload: Dict[str, Any], timeout: float, conversation_id: Optional[str] = None) -> bool:
+    """
+    POST a signed JSON payload to a Joi API path. Single attempt; True on 2xx.
+
+    `conversation_id` (a phone number or group id) picks the backend like typing
+    forwarding does; without routing the default Joi URL is used.
+    """
+    base_url = MESH_JOI_URL
+    if _routing_state and _routing_state.is_enabled() and conversation_id:
+        # A transport id may be a user (DM) or a group id: offer it as both so either rule type can match
+        _, backend_url = _routing_state.get_backend_for_payload({
+            "conversation": {"type": "group", "id": conversation_id},
+            "sender": {"transport_id": conversation_id},
+        })
+        if backend_url:
+            base_url = backend_url
+
+    secret = _get_hmac_secret()
+    if not secret:
+        logger.error("Push rejected: no HMAC secret configured (fail-closed)", extra={"action": "push_rejected"})
+        return False
+
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    headers.update(create_request_headers(body, secret))
+    try:
+        resp = _get_client().post(f"{base_url}{path}", content=body, headers=headers, timeout=timeout)
+    except Exception as e:
+        logger.warning("Push to Joi failed", extra={"path": path, "error_type": type(e).__name__, "action": "joi_push_failed"})
+        return False
+    if not 200 <= resp.status_code < 300:
+        logger.warning("Push to Joi rejected", extra={"path": path, "status": resp.status_code, "action": "joi_push_failed"})
+        return False
+    return True
+
+
 def _forward_document_sync(
     url: str,
     filename: str,

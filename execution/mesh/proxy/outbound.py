@@ -13,7 +13,7 @@ import logging
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("mesh.outbound")
@@ -31,6 +31,10 @@ DEDUPE_MAX_IDS = 10_000
 SendFn = Callable[[Dict[str, Any]], Tuple[str, Optional[int], str]]
 # notify_fn(item, state, extra) with state "stalled" | "sent" | "failed"
 NotifyFn = Callable[[Dict[str, Any], str, Dict[str, Any]], None]
+
+STATUS_PUSH_TIMEOUT_SECONDS = 5  # one push attempt
+STATUS_RETRY_SECONDS = 10  # between attempts at the head of the notifier queue
+NOTIFIER_MAX_QUEUE = 1000
 
 _STOP = object()  # wakes the worker when stop() is called
 
@@ -56,6 +60,7 @@ class OutboundQueue:
         self._cond = threading.Condition()  # guards _seen and _pending; notified when an item finishes
         self._seen: "OrderedDict[str, float]" = OrderedDict()  # message_id -> enqueue time, oldest first
         self._pending: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()  # queued + in progress, FIFO
+        self._current: Optional[str] = None  # message_id being sent right now (guarded by _cond)
         self._thread: Optional[threading.Thread] = None
         self._send_fn: Optional[SendFn] = None
         self._notify_fn: Optional[NotifyFn] = None
@@ -107,6 +112,20 @@ class OutboundQueue:
                 self._cond.wait(remaining)
             return list(self._pending)
 
+    def clear(self) -> List[str]:
+        """Drop every message that is not being sent right now; return their ids.
+
+        A send in progress is never interrupted. Dropped ids are forgotten, so a later
+        request with the same id is accepted again.
+        """
+        with self._cond:
+            dropped = [mid for mid in self._pending if mid != self._current]
+            for mid in dropped:
+                del self._pending[mid]
+                self._seen.pop(mid, None)
+            self._cond.notify_all()
+        return dropped
+
     def stop(self) -> None:
         """Stop the worker after its current step; an unfinished message stays pending."""
         self._stop.set()
@@ -120,8 +139,14 @@ class OutboundQueue:
             if entry is _STOP or self._stop.is_set():
                 break
             enqueued_at, item = entry
-            if self._deliver(item, enqueued_at):
-                with self._cond:
+            with self._cond:
+                if item["message_id"] not in self._pending:
+                    continue  # dropped by clear() while waiting in the queue
+                self._current = item["message_id"]
+            finished = self._deliver(item, enqueued_at)
+            with self._cond:
+                self._current = None
+                if finished:
                     self._pending.pop(item["message_id"], None)
                     self._cond.notify_all()
         logger.info("Outbound sender stopped", extra={"action": "outbound_stop"})
@@ -222,3 +247,98 @@ class OutboundQueue:
                 "error_type": type(exc).__name__,
                 "action": "outbound_notify_error",
             })
+
+
+class StatusNotifier:
+    """Pushes state changes to Joi in FIFO order, in memory only.
+
+    One daemon worker retries the head of the queue every `retry_seconds` while
+    `joi_alive()` is true; nothing is attempted while Joi counts as stale, and clear()
+    drops everything (the staleness flush). `post_fn(path, payload, timeout, conversation_id)`
+    makes one attempt and returns True on success.
+    """
+
+    def __init__(
+        self,
+        post_fn: Callable[..., bool],
+        joi_alive: Callable[[], bool],
+        retry_seconds: float = STATUS_RETRY_SECONDS,
+        max_queue: int = NOTIFIER_MAX_QUEUE,
+    ):
+        self._post_fn = post_fn
+        self._joi_alive = joi_alive
+        self._retry = retry_seconds
+        self._max = max_queue
+        self._items: "deque[Tuple[str, Dict[str, Any], Optional[str]]]" = deque()
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            raise RuntimeError("StatusNotifier already started")
+        self._thread = threading.Thread(target=self._run, name="status-notifier", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+
+    def push(self, path: str, payload: Dict[str, Any], conversation_id: Optional[str]) -> None:
+        """Queue a push. When the queue is full the oldest entry is dropped."""
+        with self._cond:
+            if len(self._items) >= self._max:
+                self._items.popleft()
+                logger.error("Status notifier queue full, dropped the oldest push", extra={
+                    "max_queue": self._max,
+                    "action": "notifier_overflow",
+                })
+            self._items.append((path, payload, conversation_id))
+            self._cond.notify_all()
+
+    def clear(self) -> int:
+        """Drop everything queued; return the count."""
+        with self._cond:
+            count = len(self._items)
+            self._items.clear()
+        return count
+
+    def send_now(self, path: str, payload: Dict[str, Any], timeout: float) -> bool:
+        """One direct attempt, bypassing the queue (for shutdown)."""
+        try:
+            return bool(self._post_fn(path, payload, timeout, None))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Status push raised", extra={"error_type": type(exc).__name__, "action": "notifier_send_error"})
+            return False
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            with self._cond:
+                while not self._items and not self._stop.is_set():
+                    self._cond.wait()
+                if self._stop.is_set():
+                    break
+                head = self._items[0]
+            if not self._alive():
+                self._stop.wait(self._retry)
+                continue
+            path, payload, conversation_id = head
+            ok = False
+            try:
+                ok = bool(self._post_fn(path, payload, STATUS_PUSH_TIMEOUT_SECONDS, conversation_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Status push raised", extra={"error_type": type(exc).__name__, "action": "notifier_send_error"})
+            if ok:
+                with self._cond:
+                    # the head may have been cleared or dropped meanwhile: only remove the same entry
+                    if self._items and self._items[0] is head:
+                        self._items.popleft()
+            else:
+                self._stop.wait(self._retry)
+
+    def _alive(self) -> bool:
+        try:
+            return bool(self._joi_alive())
+        except Exception:  # noqa: BLE001
+            return False
