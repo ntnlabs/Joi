@@ -18,7 +18,7 @@ from logging_config import configure_logging
 
 # Configure structured logging early
 configure_logging()
-from forwarder import forward_to_joi, forward_document_to_joi, forward_typing, set_config_state, set_routing_state
+from forwarder import forward_to_joi, forward_document_to_joi, forward_typing, post_to_joi, set_config_state, set_routing_state
 from hmac_auth import (
     InMemoryNonceStore,
     get_shared_secret,
@@ -27,7 +27,7 @@ from hmac_auth import (
     DEFAULT_TIMESTAMP_TOLERANCE_MS,
 )
 from jsonrpc_stdio import JsonRpcStdioClient
-from outbound import OutboundQueue
+from outbound import OutboundQueue, StatusNotifier
 from policy import MeshPolicy
 
 
@@ -169,21 +169,30 @@ class DeliveryTracker:
                 "recipient": _redact_pii(recipient, "phone")
             })
 
-    def mark_delivered(self, timestamps: List[int]) -> int:
-        """Mark messages as delivered. Returns count of newly marked."""
-        count = 0
+    def recipient_of(self, message_id: str) -> Optional[str]:
+        """Recipient (transport id) of a tracked message, or None."""
+        with self._lock:
+            for entry in self._messages.values():
+                if entry["message_id"] == message_id:
+                    return entry["recipient"]
+        return None
+
+    def mark_delivered(self, timestamps: List[int]) -> List[str]:
+        """Mark messages as delivered. Returns the message_ids newly marked."""
+        marked: List[str] = []
         now = int(time.time() * 1000)
         with self._lock:
             for ts in timestamps:
                 if ts in self._messages and self._messages[ts]["delivered_at"] is None:
                     self._messages[ts]["delivered_at"] = now
-                    count += 1
+                    if self._messages[ts]["message_id"]:
+                        marked.append(self._messages[ts]["message_id"])
                     logger.info("Message delivered", extra={"timestamp": ts})
-        return count
+        return marked
 
-    def mark_read(self, timestamps: List[int]) -> int:
-        """Mark messages as read. Returns count of newly marked."""
-        count = 0
+    def mark_read(self, timestamps: List[int]) -> List[str]:
+        """Mark messages as read. Returns the message_ids newly marked."""
+        marked: List[str] = []
         now = int(time.time() * 1000)
         with self._lock:
             for ts in timestamps:
@@ -192,9 +201,10 @@ class DeliveryTracker:
                     # Also mark as delivered if not already
                     if self._messages[ts]["delivered_at"] is None:
                         self._messages[ts]["delivered_at"] = now
-                    count += 1
+                    if self._messages[ts]["message_id"]:
+                        marked.append(self._messages[ts]["message_id"])
                     logger.info("Message read", extra={"timestamp": ts})
-        return count
+        return marked
 
     def get_status(self, timestamp: int) -> Optional[Dict[str, Any]]:
         """Get delivery status for a message."""
@@ -511,6 +521,63 @@ _outbound_queue = OutboundQueue()
 _shutting_down = threading.Event()  # set on shutdown: new outbound messages are refused
 _outbound_epoch: str = uuid.uuid4().hex  # identifies this queue's lifetime; returned with every 202
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
+STATUS_PATH = "/api/v1/message/status"
+LIFECYCLE_PATH = "/api/v1/mesh/lifecycle"
+_status_notifier: Optional[StatusNotifier] = None  # created in main(); pushes states to Joi
+# True until the first /config/sync of this queue lifetime (startup or after a staleness flush)
+# has been applied: then "up" is pushed. Set by the watchdog, read by the Flask handler.
+_up_pending = True
+_up_pending_lock = threading.Lock()
+
+
+def _joi_alive() -> bool:
+    """Joi counts as alive while mesh holds its key and has not missed too many checks."""
+    return _joi_missed_checks < MESH_CONFIG_STALENESS_CHECKS and _config_state.is_hmac_configured()
+
+
+def _push_status(message_id: str, state: str, conversation_id: Optional[str], **extra: Any) -> None:
+    """Queue a state push for Joi (all four payload keys always present)."""
+    if _status_notifier is None:
+        return
+    _status_notifier.push(STATUS_PATH, {
+        "message_id": message_id,
+        "state": state,
+        "signal_timestamp": extra.get("signal_timestamp"),
+        "reason": extra.get("reason"),
+    }, conversation_id)
+
+
+def _notify_outbound_state(item: Dict[str, Any], state: str, extra: Dict[str, Any]) -> None:
+    """OutboundQueue notify hook: log, then push the state to Joi."""
+    _log_outbound_state(item, state, extra)
+    _push_status(item["message_id"], state, item["conversation_id"], **extra)
+
+
+def _flush_for_stale_joi() -> None:
+    """Joi went stale: forget everything queued for it; "up" follows its next config push."""
+    global _outbound_epoch, _up_pending
+    dropped_pushes = _status_notifier.clear() if _status_notifier is not None else 0
+    dropped_messages = _outbound_queue.clear()
+    _outbound_epoch = uuid.uuid4().hex
+    with _up_pending_lock:
+        _up_pending = True
+    logger.warning("Joi stale: flushed notifier and outbound queue", extra={
+        "dropped_pushes": dropped_pushes,
+        "dropped_messages": len(dropped_messages),
+        "action": "stale_flush",
+    })
+
+
+def _push_up_if_pending() -> None:
+    """After a successful config sync: tell Joi mesh's queue started empty (once per lifetime)."""
+    global _up_pending
+    with _up_pending_lock:
+        if not _up_pending:
+            return
+        _up_pending = False
+        epoch = _outbound_epoch
+    if _status_notifier is not None:
+        _status_notifier.push(LIFECYCLE_PATH, {"event": "up", "epoch": epoch, "unsent": []}, None)
 
 
 def _start_signal_cli() -> JsonRpcStdioClient:
@@ -616,6 +683,7 @@ def _watchdog_loop():
                             "action": "config_stale",
                         })
                         _config_state.clear_hmac()
+                        _flush_for_stale_joi()
                         _joi_missed_checks = 0
                 else:
                     _joi_missed_checks = 0
@@ -847,6 +915,7 @@ def config_sync():
         return jsonify({"status": "error", "error": "apply_failed"}), 500
 
     logger.info("Config sync applied", extra={"config_hash": config_hash[:16]})
+    _push_up_if_pending()
 
     response_data: Dict[str, Any] = {
         "config_hash": config_hash,
@@ -1182,13 +1251,17 @@ def _handle_receipt_message(raw: Dict[str, Any]) -> bool:
     timestamps = [int(ts) for ts in timestamps if isinstance(ts, (int, float))]
 
     if is_delivery:
-        count = _delivery_tracker.mark_delivered(timestamps)
-        if count > 0:
-            logger.info("Processed delivery receipts", extra={"count": count, "action": "receipt_delivery"})
+        delivered = _delivery_tracker.mark_delivered(timestamps)
+        if delivered:
+            logger.info("Processed delivery receipts", extra={"count": len(delivered), "action": "receipt_delivery"})
+            for message_id in delivered:
+                _push_status(message_id, "delivered", _delivery_tracker.recipient_of(message_id))
     if is_read or is_viewed:
-        count = _delivery_tracker.mark_read(timestamps)
-        if count > 0:
-            logger.info("Processed read receipts", extra={"count": count, "action": "receipt_read"})
+        read = _delivery_tracker.mark_read(timestamps)
+        if read:
+            logger.info("Processed read receipts", extra={"count": len(read), "action": "receipt_read"})
+            for message_id in read:
+                _push_status(message_id, "read", _delivery_tracker.recipient_of(message_id))
 
     return True
 
@@ -1582,7 +1655,7 @@ def run_http_server(port: int, host: str = "0.0.0.0"):
 
 
 def main() -> None:
-    global _rpc, _account, _account_uuid, _signal_cli_bin, _signal_cli_config_dir
+    global _rpc, _account, _account_uuid, _signal_cli_bin, _signal_cli_config_dir, _status_notifier
 
     settings = load_settings()
     _account = os.getenv("SIGNAL_ACCOUNT", "")
@@ -1656,10 +1729,14 @@ def main() -> None:
     else:
         logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
 
+    # Start the status notifier (state pushes to Joi); "up" is pushed by config_sync()
+    _status_notifier = StatusNotifier(post_fn=post_to_joi, joi_alive=_joi_alive)
+    _status_notifier.start()
+
     # Start the outbound sender (one send at a time; waits while signal-cli is down)
     _outbound_queue.start(
         send_fn=_send_queued_item,
-        notify_fn=_log_outbound_state,
+        notify_fn=_notify_outbound_state,
         is_ready=lambda: _rpc_healthy and _rpc is not None,
     )
 
