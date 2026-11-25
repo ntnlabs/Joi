@@ -35,6 +35,7 @@ NotifyFn = Callable[[Dict[str, Any], str, Dict[str, Any]], None]
 STATUS_PUSH_TIMEOUT_SECONDS = 5  # one push attempt
 STATUS_RETRY_SECONDS = 10  # between attempts at the head of the notifier queue
 NOTIFIER_MAX_QUEUE = 1000
+PUSH_GIVE_UP_SECONDS = 15 * 60  # a push still undelivered this long after its first attempt is dropped
 
 _STOP = object()  # wakes the worker when stop() is called
 
@@ -139,14 +140,8 @@ class OutboundQueue:
             if entry is _STOP or self._stop.is_set():
                 break
             enqueued_at, item = entry
-            with self._cond:
-                if item["message_id"] not in self._pending:
-                    continue  # dropped by clear() while waiting in the queue
-                self._current = item["message_id"]
-            finished = self._deliver(item, enqueued_at)
-            with self._cond:
-                self._current = None
-                if finished:
+            if self._deliver(item, enqueued_at):
+                with self._cond:
                     self._pending.pop(item["message_id"], None)
                     self._cond.notify_all()
         logger.info("Outbound sender stopped", extra={"action": "outbound_stop"})
@@ -162,6 +157,8 @@ class OutboundQueue:
         attempts = 0
         unknowns = 0
         while not self._stop.is_set():
+            if not self._is_pending(message_id):
+                return True  # dropped by clear(): stop quietly, no notify
             now = self._clock()
             age = now - enqueued_at
             if age >= GIVE_UP_AFTER_SECONDS:
@@ -183,8 +180,16 @@ class OutboundQueue:
                 next_try = now + NOT_READY_POLL_SECONDS
                 continue
 
+            with self._cond:
+                if message_id not in self._pending:
+                    return True  # dropped by clear() after the last check
+                self._current = message_id  # from here until the RPC returns, clear() keeps it
             attempts += 1
-            state, signal_timestamp, reason = self._send(item)
+            try:
+                state, signal_timestamp, reason = self._send(item)
+            finally:
+                with self._cond:
+                    self._current = None
             if state == "sent":
                 self._notify(item, "sent", {"signal_timestamp": signal_timestamp})
                 return True
@@ -214,6 +219,10 @@ class OutboundQueue:
             })
             next_try = self._clock() + delay
         return False
+
+    def _is_pending(self, message_id: str) -> bool:
+        with self._cond:
+            return message_id in self._pending
 
     def _ready(self) -> bool:
         try:
@@ -255,7 +264,9 @@ class StatusNotifier:
     One daemon worker retries the head of the queue every `retry_seconds` while
     `joi_alive()` is true; nothing is attempted while Joi counts as stale, and clear()
     drops everything (the staleness flush). `post_fn(path, payload, timeout, conversation_id)`
-    makes one attempt and returns True on success.
+    makes one attempt and returns "ok", "retry" or "reject:<http status>" (True/False mean ok/retry).
+    A rejected push, or one still undelivered PUSH_GIVE_UP_SECONDS after its first attempt,
+    is dropped with an error log so it cannot block the pushes behind it.
     """
 
     def __init__(
@@ -264,12 +275,14 @@ class StatusNotifier:
         joi_alive: Callable[[], bool],
         retry_seconds: float = STATUS_RETRY_SECONDS,
         max_queue: int = NOTIFIER_MAX_QUEUE,
+        clock: Callable[[], float] = time.monotonic,
     ):
+        self._clock = clock
         self._post_fn = post_fn
         self._joi_alive = joi_alive
         self._retry = retry_seconds
         self._max = max_queue
-        self._items: "deque[Tuple[str, Dict[str, Any], Optional[str]]]" = deque()
+        self._items: "deque[list]" = deque()  # [path, payload, conversation_id, first_try_time_or_None]
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -294,7 +307,7 @@ class StatusNotifier:
                     "max_queue": self._max,
                     "action": "notifier_overflow",
                 })
-            self._items.append((path, payload, conversation_id))
+            self._items.append([path, payload, conversation_id, None])
             self._cond.notify_all()
 
     def clear(self) -> int:
@@ -307,7 +320,7 @@ class StatusNotifier:
     def send_now(self, path: str, payload: Dict[str, Any], timeout: float) -> bool:
         """One direct attempt, bypassing the queue (for shutdown)."""
         try:
-            return bool(self._post_fn(path, payload, timeout, None))
+            return self._outcome(self._post_fn(path, payload, timeout, None))[0] == "ok"
         except Exception as exc:  # noqa: BLE001
             logger.error("Status push raised", extra={"error_type": type(exc).__name__, "action": "notifier_send_error"})
             return False
@@ -323,19 +336,41 @@ class StatusNotifier:
             if not self._alive():
                 self._stop.wait(self._retry)
                 continue
-            path, payload, conversation_id = head
-            ok = False
+            path, payload, conversation_id, first = head
+            if first is None:
+                first = head[3] = self._clock()
+            result, status = "retry", None
             try:
-                ok = bool(self._post_fn(path, payload, STATUS_PUSH_TIMEOUT_SECONDS, conversation_id))
+                result, status = self._outcome(self._post_fn(path, payload, STATUS_PUSH_TIMEOUT_SECONDS, conversation_id))
             except Exception as exc:  # noqa: BLE001
                 logger.error("Status push raised", extra={"error_type": type(exc).__name__, "action": "notifier_send_error"})
-            if ok:
+            drop = result in ("ok", "reject")
+            if result == "reject" or (result == "retry" and self._clock() - first >= PUSH_GIVE_UP_SECONDS):
+                drop = True
+                logger.error("Status push dropped", extra={
+                    "path": path,
+                    "message_id": payload.get("message_id"),
+                    "status": status,
+                    "reason": "rejected" if result == "reject" else "gave_up",
+                    "action": "notifier_push_dropped",
+                })
+            if drop:
                 with self._cond:
                     # the head may have been cleared or dropped meanwhile: only remove the same entry
                     if self._items and self._items[0] is head:
                         self._items.popleft()
             else:
                 self._stop.wait(self._retry)
+
+    @staticmethod
+    def _outcome(result: Any) -> Tuple[str, Optional[int]]:
+        """Map a post_fn answer to ("ok" | "retry" | "reject", http status or None)."""
+        if result is True or result == "ok":
+            return "ok", None
+        if isinstance(result, str) and result.startswith("reject"):
+            _, _, status = result.partition(":")
+            return "reject", int(status) if status.isdigit() else None
+        return "retry", None
 
     def _alive(self) -> bool:
         try:
