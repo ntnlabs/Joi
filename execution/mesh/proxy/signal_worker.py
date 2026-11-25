@@ -153,13 +153,14 @@ class DeliveryTracker:
         self._ttl = ttl_seconds
         self._max_size = max_size
 
-    def register_sent(self, timestamp: int, recipient: str, message_id: Optional[str] = None) -> None:
+    def register_sent(self, timestamp: int, recipient: str, message_id: Optional[str] = None, is_group: bool = False) -> None:
         """Register a sent message for delivery tracking."""
         with self._lock:
             self._prune()
             self._messages[timestamp] = {
                 "message_id": message_id,
                 "recipient": recipient,
+                "is_group": is_group,
                 "sent_at": int(time.time() * 1000),
                 "delivered_at": None,
                 "read_at": None,
@@ -169,6 +170,16 @@ class DeliveryTracker:
                 "recipient": _redact_pii(recipient, "phone")
             })
 
+    @staticmethod
+    def _sender_ok(entry: Dict[str, Any], sender_ids: Optional[Tuple[str, ...]]) -> bool:
+        """A 1:1 message accepts receipts only from its recipient; a group message from any sender.
+
+        sender_ids=None (no check requested) accepts.
+        """
+        if sender_ids is None or entry.get("is_group"):
+            return True
+        return entry["recipient"] in sender_ids
+
     def recipient_of(self, message_id: str) -> Optional[str]:
         """Recipient (transport id) of a tracked message, or None."""
         with self._lock:
@@ -177,26 +188,26 @@ class DeliveryTracker:
                     return entry["recipient"]
         return None
 
-    def mark_delivered(self, timestamps: List[int]) -> List[str]:
+    def mark_delivered(self, timestamps: List[int], sender_ids: Optional[Tuple[str, ...]] = None) -> List[str]:
         """Mark messages as delivered. Returns the message_ids newly marked."""
         marked: List[str] = []
         now = int(time.time() * 1000)
         with self._lock:
             for ts in timestamps:
-                if ts in self._messages and self._messages[ts]["delivered_at"] is None:
+                if ts in self._messages and self._messages[ts]["delivered_at"] is None and self._sender_ok(self._messages[ts], sender_ids):
                     self._messages[ts]["delivered_at"] = now
                     if self._messages[ts]["message_id"]:
                         marked.append(self._messages[ts]["message_id"])
                     logger.info("Message delivered", extra={"timestamp": ts})
         return marked
 
-    def mark_read(self, timestamps: List[int]) -> List[str]:
+    def mark_read(self, timestamps: List[int], sender_ids: Optional[Tuple[str, ...]] = None) -> List[str]:
         """Mark messages as read. Returns the message_ids newly marked."""
         marked: List[str] = []
         now = int(time.time() * 1000)
         with self._lock:
             for ts in timestamps:
-                if ts in self._messages and self._messages[ts]["read_at"] is None:
+                if ts in self._messages and self._messages[ts]["read_at"] is None and self._sender_ok(self._messages[ts], sender_ids):
                     self._messages[ts]["read_at"] = now
                     # Also mark as delivered if not already
                     if self._messages[ts]["delivered_at"] is None:
@@ -521,6 +532,7 @@ _outbound_queue = OutboundQueue()
 _shutting_down = threading.Event()  # set on shutdown: new outbound messages are refused
 _outbound_epoch: str = uuid.uuid4().hex  # identifies this queue's lifetime; returned with every 202
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
+MAX_RECEIPT_TIMESTAMPS = 100  # timestamps handled per receipt; the rest are ignored
 STATUS_PATH = "/api/v1/message/status"
 LIFECYCLE_PATH = "/api/v1/mesh/lifecycle"
 _status_notifier: Optional[StatusNotifier] = None  # created in main(); pushes states to Joi
@@ -1081,7 +1093,7 @@ def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
     # Track for delivery confirmation
     recipient_id = item["recipient_id"]
     if sent_at:
-        _delivery_tracker.register_sent(sent_at, recipient_id, message_id)
+        _delivery_tracker.register_sent(sent_at, recipient_id, message_id, is_group="groupId" in item["payload"])
 
     is_group = "groupId" in item["payload"]
     recipient_display = _redact_pii(recipient_id, "group") if is_group else _redact_pii(recipient_id, "phone")
@@ -1237,8 +1249,8 @@ def _handle_receipt_message(raw: Dict[str, Any]) -> bool:
     timestamps = receipt.get("timestamps", [])
 
     logger.debug(
-        "Receipt: isDelivery=%s isRead=%s isViewed=%s timestamps=%s",
-        is_delivery, is_read, is_viewed, timestamps
+        "Receipt: isDelivery=%s isRead=%s isViewed=%s count=%s",
+        is_delivery, is_read, is_viewed, len(timestamps) if isinstance(timestamps, list) else 1
     )
 
     if not timestamps:
@@ -1248,16 +1260,21 @@ def _handle_receipt_message(raw: Dict[str, Any]) -> bool:
         timestamps = [timestamps]
 
     # Convert to ints
-    timestamps = [int(ts) for ts in timestamps if isinstance(ts, (int, float))]
+    timestamps = [int(ts) for ts in timestamps if isinstance(ts, (int, float))][:MAX_RECEIPT_TIMESTAMPS]
+
+    # Who sent the receipt: for a 1:1 message only its recipient counts (a group member's is always real)
+    sender_ids = tuple(
+        str(v) for v in (envelope.get("sourceNumber"), envelope.get("sourceUuid"), envelope.get("source")) if v
+    )
 
     if is_delivery:
-        delivered = _delivery_tracker.mark_delivered(timestamps)
+        delivered = _delivery_tracker.mark_delivered(timestamps, sender_ids)
         if delivered:
             logger.info("Processed delivery receipts", extra={"count": len(delivered), "action": "receipt_delivery"})
             for message_id in delivered:
                 _push_status(message_id, "delivered", _delivery_tracker.recipient_of(message_id))
     if is_read or is_viewed:
-        read = _delivery_tracker.mark_read(timestamps)
+        read = _delivery_tracker.mark_read(timestamps, sender_ids)
         if read:
             logger.info("Processed read receipts", extra={"count": len(read), "action": "receipt_read"})
             for message_id in read:

@@ -336,27 +336,38 @@ def forward_typing(sender: str, conversation_id: str) -> None:
         logger.debug("Typing forward failed (non-critical)", extra={"error": str(e)})
 
 
-def post_to_joi(path: str, payload: Dict[str, Any], timeout: float, conversation_id: Optional[str] = None) -> bool:
+def post_to_joi(path: str, payload: Dict[str, Any], timeout: float, conversation_id: Optional[str] = None) -> str:
     """
-    POST a signed JSON payload to a Joi API path. Single attempt; True on 2xx.
+    POST a signed JSON payload to a Joi API path. Single attempt.
 
-    `conversation_id` (a phone number or group id) picks the backend like typing
-    forwarding does; without routing the default Joi URL is used.
+    Returns "ok" (2xx), "retry" (connection error, timeout, 5xx, 401, 403, 408, 429, or no key
+    yet) or "reject:<status>" (any other 4xx: retrying cannot help).
+
+    `conversation_id` (a phone number or group id; None = default backend) picks the backend;
+    a routed push is signed with that backend's secret. Without routing the default URL and key are used.
     """
     base_url = MESH_JOI_URL
-    if _routing_state and _routing_state.is_enabled() and conversation_id:
-        # A transport id may be a user (DM) or a group id: offer it as both so either rule type can match
-        _, backend_url = _routing_state.get_backend_for_payload({
-            "conversation": {"type": "group", "id": conversation_id},
-            "sender": {"transport_id": conversation_id},
+    secret: Optional[bytes] = None
+    if _routing_state and _routing_state.is_enabled():
+        # A transport id may be a user (DM) or a group id: offer it as both so either rule type can match.
+        # Without a conversation (lifecycle pushes) the default backend answers.
+        cid = conversation_id or ""
+        backend_name, backend_url = _routing_state.get_backend_for_payload({
+            "conversation": {"type": "group", "id": cid},
+            "sender": {"transport_id": cid},
         })
         if backend_url:
             base_url = backend_url
-
-    secret = _get_hmac_secret()
+            secret = get_shared_secret_for_backend(backend_name)
+            if not secret:
+                logger.error("Push rejected: no HMAC secret for backend (fail-closed)", extra={
+                    "backend": backend_name, "action": "push_rejected"})
+                return "retry"
+    else:
+        secret = _get_hmac_secret()
     if not secret:
         logger.error("Push rejected: no HMAC secret configured (fail-closed)", extra={"action": "push_rejected"})
-        return False
+        return "retry"
 
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -365,11 +376,14 @@ def post_to_joi(path: str, payload: Dict[str, Any], timeout: float, conversation
         resp = _get_client().post(f"{base_url}{path}", content=body, headers=headers, timeout=timeout)
     except Exception as e:
         logger.warning("Push to Joi failed", extra={"path": path, "error_type": type(e).__name__, "action": "joi_push_failed"})
-        return False
-    if not 200 <= resp.status_code < 300:
-        logger.warning("Push to Joi rejected", extra={"path": path, "status": resp.status_code, "action": "joi_push_failed"})
-        return False
-    return True
+        return "retry"
+    code = resp.status_code
+    if 200 <= code < 300:
+        return "ok"
+    logger.warning("Push to Joi not accepted", extra={"path": path, "status": code, "action": "joi_push_failed"})
+    if 400 <= code < 500 and code not in (401, 403, 408, 429):
+        return f"reject:{code}"
+    return "retry"
 
 
 def _forward_document_sync(
