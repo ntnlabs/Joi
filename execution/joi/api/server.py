@@ -4649,9 +4649,13 @@ def _send_to_mesh(
     """Hand a message to mesh for delivery via Signal.
 
     The outbox row is written (state unsent) before the post. Retrying with the same
-    message_id reuses that row, and mesh ignores the duplicate id. Mesh answers 202
-    "queued" (True); a legacy mesh answers 200 "ok" (True, row sent); everything else
-    returns False and the row is failed or stays unsent (Wind kinds: dropped).
+    message_id reuses that row, and mesh ignores the duplicate id.
+
+    Returns True when mesh queued it (202), a legacy mesh sent it (200 "ok"), or mesh could
+    not be reached / refused for a retryable reason: the row then stays unsent and the
+    outbox re-posts it with the same id, so callers must not send again themselves.
+    Returns False only for failed (mesh refused for good) and for Wind/wake-up rows,
+    which become dropped.
     """
     # Check outbound rate limit (critical messages bypass)
     allowed, reason = outbound_limiter.check_and_record(is_critical=is_critical)
@@ -4750,6 +4754,12 @@ def _send_to_mesh(
     elif kind in ("wind", "wakeup"):
         # Never retried: Wind recorded nothing, so nothing is lost by dropping
         memory.set_outbox_state(message_id, "dropped")
+    else:
+        # unsent: the outbox owns the retry (same id); the caller is done
+        logger.error("Mesh did not accept message, outbox will retry", extra={
+            "message_id": message_id, "kind": kind, "outcome": outcome, "reason": why, "action": "mesh_send_unsent",
+        })
+        return True
     logger.error("Mesh did not accept message", extra={
         "message_id": message_id, "kind": kind, "outcome": outcome, "reason": why, "action": "mesh_send_failed",
     })

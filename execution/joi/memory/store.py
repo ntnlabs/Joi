@@ -2533,34 +2533,32 @@ class MemoryStore:
         change leaves the row as it was. None if the id is unknown.
         """
         order = self._OUTBOX_ORDER
+        sent_idx = order.index("sent")
         if state not in order and state not in self._OUTBOX_TERMINAL:
             raise ValueError(f"unknown outbox state: {state}")
-        conn = self._connect()
-        row = conn.execute("SELECT * FROM outbox WHERE message_id = ?", (message_id,)).fetchone()
-        if row is None:
-            return None
-        cur = row["state"]
-        sent_idx = order.index("sent")
-        if cur in ("failed", "resent"):
-            allowed = False
-        elif cur == "dropped":
-            allowed = state in order[sent_idx:] or state in ("failed", "resent", "dropped")
-        elif state in self._OUTBOX_TERMINAL:
-            allowed = cur in order[:sent_idx]
+        # The rule is checked inside the UPDATE itself, so a concurrent change from another
+        # thread (e.g. a status push) cannot be overwritten between a read and a write.
+        if state in self._OUTBOX_TERMINAL:
+            # failed/dropped/resent: only from not-yet-sent states (dropped may become failed/resent)
+            prior = list(order[:sent_idx]) + ["dropped"]
         else:
-            allowed = order.index(state) >= order.index(cur)
-        if allowed:
-            conn.execute(
-                """
-                UPDATE outbox SET state = ?,
-                    signal_timestamp = COALESCE(?, signal_timestamp),
-                    mesh_epoch = COALESCE(?, mesh_epoch),
-                    updated_at = ?
-                WHERE message_id = ?
-                """,
-                (state, signal_timestamp, mesh_epoch, int(time.time() * 1000), message_id),
-            )
-            conn.commit()
+            # forward only; a dropped row may still move to sent/delivered/read (late ack)
+            prior = list(order[:order.index(state) + 1])
+            if order.index(state) >= sent_idx:
+                prior.append("dropped")
+        marks = ",".join("?" for _ in prior)
+        conn = self._connect()
+        conn.execute(
+            f"""
+            UPDATE outbox SET state = ?,
+                signal_timestamp = COALESCE(?, signal_timestamp),
+                mesh_epoch = COALESCE(?, mesh_epoch),
+                updated_at = ?
+            WHERE message_id = ? AND state IN ({marks})
+            """,
+            (state, signal_timestamp, mesh_epoch, int(time.time() * 1000), message_id, *prior),
+        )
+        conn.commit()
         return self.get_outbox(message_id)
 
     def get_outbox_in_states(self, states: List[str]) -> List[Dict[str, Any]]:
