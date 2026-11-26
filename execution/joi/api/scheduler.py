@@ -132,6 +132,17 @@ class Scheduler:
         self._translate_outbound = translate_outbound
         self._generate_alert_message = generate_alert_message
 
+    def _due_local(self, due, conversation_id: str) -> str:
+        """Due time as HH:MM in the conversation's local time zone (due: aware datetime or ISO string)."""
+        try:
+            if isinstance(due, str):
+                due = datetime.fromisoformat(due.replace("Z", "+00:00"))
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+            return due.astimezone(self._get_conversation_tz(conversation_id)).strftime("%H:%M")
+        except Exception:
+            return ""
+
     def _get_conversation_tz(self, conversation_id: str):
         """Per-conversation timezone, falls back to UTC."""
         from zoneinfo import ZoneInfo
@@ -359,6 +370,7 @@ class Scheduler:
             text=text,
             reply_to=None,
             is_critical=True,
+            kind="tamper",
         )
         if not success:
             logger.warning("Tamper alert not sent; will go out after a restart", extra={"action": "alert_retry"})
@@ -795,6 +807,7 @@ class Scheduler:
                 text=text,
                 reply_to=None,
                 is_critical=True,
+                kind="alert",
             )
             kinds = sorted({a["kind"] for a in batch})
             if not success:
@@ -883,6 +896,7 @@ class Scheduler:
             text=message_text,
             reply_to=None,
             is_critical=False,
+            kind="wakeup",
         )
 
         if success and self._memory:
@@ -1081,6 +1095,7 @@ class Scheduler:
                     text=message_text,
                     reply_to=None,
                     is_critical=False,
+                    kind="wind",
                 )
 
                 if success:
@@ -1203,6 +1218,8 @@ class Scheduler:
                     text=message_text,
                     reply_to=None,
                     is_critical=False,
+                    kind="reminder",
+                    meta={"due_local": self._due_local(reminder.due_at, reminder.conversation_id), "base_text": message_text},
                 )
 
                 if success:
@@ -1294,6 +1311,8 @@ class Scheduler:
                     text=message_text,
                     reply_to=None,
                     is_critical=False,
+                    kind="note_reminder",
+                    meta={"due_local": self._due_local(note.remind_at, note.conversation_id), "base_text": message_text},
                 )
 
                 if success:

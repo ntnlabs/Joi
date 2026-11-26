@@ -4,6 +4,7 @@ Joi Memory Store - SQLite/SQLCipher database for conversation and state.
 See memory-store-schema.md for full schema documentation.
 """
 
+import json
 import logging
 import os
 import re
@@ -562,6 +563,26 @@ CREATE TABLE IF NOT EXISTS joi_alerts (
     message_text TEXT,                -- generated once, reused if sending is retried
     delivered_at INTEGER              -- epoch ms; NULL = pending
 );
+
+-- Outbox: one row per message handed to mesh, so its delivery state is known.
+-- States: unsent < queued < stalled < sent < delivered < read; terminal: failed, dropped, resent.
+CREATE TABLE IF NOT EXISTS outbox (
+    message_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,                   -- reply, reaction, command, wind, wakeup, reminder, note_reminder, alert, tamper
+    conversation_id TEXT NOT NULL,
+    conv_type TEXT NOT NULL,              -- 'direct' or 'group'
+    recipient_id TEXT NOT NULL,
+    recipient_transport_id TEXT NOT NULL,
+    reply_to TEXT,
+    text TEXT NOT NULL,                   -- exactly what was handed to mesh
+    meta TEXT,                            -- JSON
+    state TEXT NOT NULL,
+    mesh_epoch TEXT,
+    signal_timestamp INTEGER,
+    created_at INTEGER NOT NULL,          -- epoch ms
+    updated_at INTEGER NOT NULL           -- epoch ms
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state);
 
 -- sqlite-vec virtual tables: dense vector index per surface, keyed by main-table rowid.
 -- Created here for fresh installs; migration code creates them for existing DBs.
@@ -2454,6 +2475,134 @@ class MemoryStore:
         now_ms = int(time.time() * 1000)
         conn.executemany("UPDATE joi_alerts SET delivered_at = ? WHERE id = ?", [(now_ms, i) for i in alert_ids])
         conn.commit()
+
+    # --- Outbox (messages handed to mesh) ---
+
+    _OUTBOX_ORDER = ["unsent", "queued", "stalled", "sent", "delivered", "read"]
+    _OUTBOX_TERMINAL = ("failed", "dropped", "resent")
+
+    @staticmethod
+    def _outbox_row(row) -> Dict[str, Any]:
+        d = dict(row)
+        if d.get("meta"):
+            try:
+                d["meta"] = json.loads(d["meta"])
+            except ValueError:
+                d["meta"] = {}
+        else:
+            d["meta"] = {}
+        return d
+
+    def add_outbox(self, row: Dict[str, Any]) -> None:
+        """Insert an outbox row (existing message_id is left untouched)."""
+        now_ms = int(time.time() * 1000)
+        meta = row.get("meta")
+        conn = self._connect()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO outbox (message_id, kind, conversation_id, conv_type, recipient_id,
+                recipient_transport_id, reply_to, text, meta, state, mesh_epoch, signal_timestamp,
+                created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["message_id"], row["kind"], row["conversation_id"], row["conv_type"],
+                row["recipient_id"], row["recipient_transport_id"], row.get("reply_to"), row["text"],
+                json.dumps(meta) if isinstance(meta, dict) else meta,
+                row.get("state", "unsent"), row.get("mesh_epoch"), row.get("signal_timestamp"),
+                row.get("created_at", now_ms), row.get("updated_at", now_ms),
+            ),
+        )
+        conn.commit()
+
+    def get_outbox(self, message_id: str) -> Optional[Dict[str, Any]]:
+        row = self._connect().execute("SELECT * FROM outbox WHERE message_id = ?", (message_id,)).fetchone()
+        return self._outbox_row(row) if row else None
+
+    def set_outbox_state(
+        self,
+        message_id: str,
+        state: str,
+        signal_timestamp: Optional[int] = None,
+        mesh_epoch: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Move a row to `state` if the forward-only rules allow it; return the row after the call.
+
+        Order: unsent < queued < stalled < sent < delivered < read. A dropped row may still
+        move to sent/delivered/read (late ack). failed and resent never change. A refused
+        change leaves the row as it was. None if the id is unknown.
+        """
+        order = self._OUTBOX_ORDER
+        if state not in order and state not in self._OUTBOX_TERMINAL:
+            raise ValueError(f"unknown outbox state: {state}")
+        conn = self._connect()
+        row = conn.execute("SELECT * FROM outbox WHERE message_id = ?", (message_id,)).fetchone()
+        if row is None:
+            return None
+        cur = row["state"]
+        sent_idx = order.index("sent")
+        if cur in ("failed", "resent"):
+            allowed = False
+        elif cur == "dropped":
+            allowed = state in order[sent_idx:] or state in ("failed", "resent", "dropped")
+        elif state in self._OUTBOX_TERMINAL:
+            allowed = cur in order[:sent_idx]
+        else:
+            allowed = order.index(state) >= order.index(cur)
+        if allowed:
+            conn.execute(
+                """
+                UPDATE outbox SET state = ?,
+                    signal_timestamp = COALESCE(?, signal_timestamp),
+                    mesh_epoch = COALESCE(?, mesh_epoch),
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (state, signal_timestamp, mesh_epoch, int(time.time() * 1000), message_id),
+            )
+            conn.commit()
+        return self.get_outbox(message_id)
+
+    def get_outbox_in_states(self, states: List[str]) -> List[Dict[str, Any]]:
+        if not states:
+            return []
+        marks = ",".join("?" for _ in states)
+        rows = self._connect().execute(
+            f"SELECT * FROM outbox WHERE state IN ({marks}) ORDER BY created_at", list(states)
+        ).fetchall()
+        return [self._outbox_row(r) for r in rows]
+
+    def has_wind_in_flight(self, conversation_id: str) -> bool:
+        """True if a wind/wakeup message of this conversation is queued/stalled and fresh (20 min)."""
+        cutoff = int(time.time() * 1000) - 20 * 60 * 1000
+        row = self._connect().execute(
+            """
+            SELECT 1 FROM outbox WHERE conversation_id = ? AND kind IN ('wind', 'wakeup')
+              AND state IN ('queued', 'stalled') AND updated_at >= ? LIMIT 1
+            """,
+            (conversation_id, cutoff),
+        ).fetchone()
+        return row is not None
+
+    def drop_stale_in_flight(self, before_ms: int) -> int:
+        """queued/stalled rows not updated since before_ms become dropped. Returns the count."""
+        conn = self._connect()
+        cur = conn.execute(
+            "UPDATE outbox SET state = 'dropped', updated_at = ? WHERE state IN ('queued', 'stalled') AND updated_at < ?",
+            (int(time.time() * 1000), before_ms),
+        )
+        conn.commit()
+        return cur.rowcount
+
+    def purge_outbox(self, before_ms: int) -> int:
+        """Delete rows in a final state (failed, dropped, resent, sent, delivered, read) older than before_ms."""
+        conn = self._connect()
+        cur = conn.execute(
+            "DELETE FROM outbox WHERE updated_at < ? AND state IN ('failed','dropped','resent','sent','delivered','read')",
+            (before_ms,),
+        )
+        conn.commit()
+        return cur.rowcount
 
     def set_state(self, key: str, value: str) -> None:
         """Set a system state value."""
