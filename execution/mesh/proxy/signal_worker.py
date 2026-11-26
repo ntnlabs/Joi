@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -531,6 +532,14 @@ RESTART_COOLDOWN_SECONDS = 30  # Wait between restart attempts
 _outbound_queue = OutboundQueue()
 _shutting_down = threading.Event()  # set on shutdown: new outbound messages are refused
 _outbound_epoch: str = uuid.uuid4().hex  # identifies this queue's lifetime; returned with every 202
+# Graceful stop on SIGTERM/SIGINT; the total stays well under the unit's TimeoutStopSec=60
+SHUTDOWN_FLUSH_SECONDS = 20  # wait this long for the outbound queue to empty
+SHUTDOWN_NOTIFY_SECONDS = 10  # then this long for pending status pushes + the shutting_down push
+SIGNAL_CLI_STOP_SECONDS = 15  # then this long for signal-cli to exit on SIGTERM before SIGKILL
+EXIT_CHECK_SECONDS = 1.0  # the receive loop checks _exit_now at least this often
+_exit_now = threading.Event()  # set by the shutdown thread when done: the receive loop ends
+_shutdown_started = threading.Lock()  # taken once (never released): one shutdown per process
+_outbound_accept_lock = threading.Lock()  # the outbound route queues under it; the flush waits for it
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
 MAX_RECEIPT_TIMESTAMPS = 100  # timestamps handled per receipt; the rest are ignored
 STATUS_PATH = "/api/v1/message/status"
@@ -592,6 +601,60 @@ def _push_up_if_pending() -> None:
         _status_notifier.push(LIFECYCLE_PATH, {"event": "up", "epoch": epoch, "unsent": []}, None)
 
 
+def _begin_shutdown(signum, frame) -> None:
+    """SIGTERM/SIGINT handler (main thread): refuse new outbound, start the shutdown thread once.
+
+    Kept minimal on purpose (no logging: it may interrupt a log write); later signals do nothing.
+    """
+    if not _shutdown_started.acquire(blocking=False):
+        return
+    _shutting_down.set()
+    threading.Thread(target=_graceful_shutdown, args=(signum,), name="mesh-shutdown", daemon=True).start()
+
+
+def _graceful_shutdown(signum: Optional[int] = None) -> None:
+    """Shutdown thread: flush the outbound queue, tell Joi which ids were not sent, then let main() exit.
+
+    Inbound keeps flowing meanwhile: the receive loop runs until _exit_now, then main() closes
+    signal-cli gracefully. _exit_now is set even if a step fails, so mesh never hangs here.
+    """
+    try:
+        logger.warning("Shutdown requested: refusing new outbound, flushing the queue", extra={
+            "signal": signum,
+            "pending": len(_outbound_queue.pending_ids()),
+            "timeout_seconds": SHUTDOWN_FLUSH_SECONDS,
+            "action": "shutdown_begin",
+        })
+        with _outbound_accept_lock:
+            pass  # a request that passed the shutting_down check before the signal finishes queueing first
+        unsent = _outbound_queue.drain(SHUTDOWN_FLUSH_SECONDS)  # a send inside the RPC call is waited for
+        _outbound_queue.stop()
+        notifier = _status_notifier
+        if notifier is None:
+            logger.warning("Shutdown: no status notifier, Joi not told", extra={
+                "unsent": len(unsent), "action": "shutdown_notify_skipped"})
+            return
+        # One budget for both: pending pushes (e.g. "sent") first, so they reach Joi before the
+        # lifecycle push; the second half is kept for the lifecycle push itself.
+        deadline = time.monotonic() + SHUTDOWN_NOTIFY_SECONDS
+        notifier.stop()  # no background attempts from here: flush() delivers in order
+        left = notifier.flush(SHUTDOWN_NOTIFY_SECONDS / 2)
+        remaining = deadline - time.monotonic()
+        told = remaining > 0 and notifier.send_now(LIFECYCLE_PATH, {
+            "event": "shutting_down", "epoch": _outbound_epoch, "unsent": unsent,
+        }, timeout=remaining)
+        logger.warning("Shutdown: queue flushed, Joi notified", extra={
+            "unsent": len(unsent),
+            "pushes_left": left,
+            "joi_told": told,
+            "action": "shutdown_notified",
+        })
+    except Exception as exc:  # noqa: BLE001 - never block the exit
+        logger.error("Shutdown sequence failed", extra={"error_type": type(exc).__name__, "action": "shutdown_error"})
+    finally:
+        _exit_now.set()
+
+
 def _start_signal_cli() -> JsonRpcStdioClient:
     """Start signal-cli subprocess and return RPC client."""
     global _rpc_healthy
@@ -643,6 +706,10 @@ def _restart_signal_cli() -> bool:
         # Wait before restart
         time.sleep(RESTART_COOLDOWN_SECONDS)
 
+        if _shutting_down.is_set():  # shutdown began during the cooldown: never start a new signal-cli
+            logger.warning("Shutting down - signal-cli not restarted", extra={"action": "restart_skipped"})
+            return False
+
         try:
             _rpc = _start_signal_cli()
 
@@ -679,6 +746,10 @@ def _watchdog_loop():
     while True:
         time.sleep(WATCHDOG_INTERVAL_SECONDS)
 
+        if _shutting_down.is_set():  # no staleness flush and no signal-cli restart while stopping
+            logger.info("Watchdog stopped: shutting down", extra={"action": "watchdog_stop"})
+            return
+
         try:
             # --- Joi staleness check ---
             if _config_state.is_hmac_configured():
@@ -708,6 +779,8 @@ def _watchdog_loop():
                 if not _rpc.is_alive():
                     logger.error("Watchdog: signal-cli process died")
                     _rpc_healthy = False
+                    if _shutting_down.is_set():  # shutdown began during this cycle
+                        return
                     _restart_signal_cli()
                     continue
 
@@ -716,6 +789,8 @@ def _watchdog_loop():
                 if not _rpc.health_check(timeout=WATCHDOG_TIMEOUT_SECONDS):
                     logger.error("Watchdog: signal-cli not responding to health check")
                     _rpc_healthy = False
+                    if _shutting_down.is_set():  # shutdown began during this cycle
+                        return
                     _restart_signal_cli()
                     continue
 
@@ -1171,12 +1246,16 @@ def send_outbound():
 
     recipient_id = group_id if target == "group" else transport_id
     recipient_display = _redact_pii(group_id, "group") if target == "group" else _redact_pii(transport_id, "phone")
-    if _outbound_queue.enqueue({
-        "message_id": message_id,
-        "conversation_id": recipient_id,
-        "recipient_id": recipient_id,
-        "payload": payload,
-    }):
+    with _outbound_accept_lock:  # the shutdown flush starts only after this: nothing is queued behind it
+        if _shutting_down.is_set():  # the signal landed after the check above
+            return jsonify({"status": "error", "error": "shutting_down"}), 503
+        queued = _outbound_queue.enqueue({
+            "message_id": message_id,
+            "conversation_id": recipient_id,
+            "recipient_id": recipient_id,
+            "payload": payload,
+        })
+    if queued:
         logger.info("Queued message", extra={
             "recipient": recipient_display,
             "message_id": message_id,
@@ -1699,6 +1778,11 @@ def main() -> None:
     set_config_state(_config_state)  # Share with forwarder to avoid module import issues
     set_routing_state(_routing_state)  # Share routing state for multi-backend forwarding
 
+    # Graceful stop from here on: with KillMode=mixed only this process gets systemd's SIGTERM,
+    # and signal-cli must be closed by us (main thread only: signal.signal requires it)
+    signal.signal(signal.SIGTERM, _begin_shutdown)
+    signal.signal(signal.SIGINT, _begin_shutdown)
+
     # Start signal-cli subprocess
     _rpc = _start_signal_cli()
 
@@ -1765,16 +1849,18 @@ def main() -> None:
     watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
     watchdog_thread.start()
 
+    # Short polls so the loop sees _exit_now quickly; notifications are still returned as they arrive
+    poll_seconds = min(notification_wait_seconds, EXIT_CHECK_SECONDS)
     try:
-        while True:
+        while not _exit_now.is_set():  # keeps receiving and forwarding during a shutdown flush
             try:
                 # Check if RPC is healthy before polling
                 if not _rpc_healthy or _rpc is None:
                     logger.warning("RPC unhealthy, waiting for watchdog to restart...")
-                    time.sleep(5)
+                    _exit_now.wait(5)
                     continue
 
-                notification = _rpc.pop_notification(timeout=notification_wait_seconds)
+                notification = _rpc.pop_notification(timeout=poll_seconds)
                 if notification is None:
                     continue
 
@@ -1917,7 +2003,14 @@ def main() -> None:
                 logger.error("signal_worker error", extra={"error": str(exc)})
                 time.sleep(1)
     finally:
-        _rpc.close()
+        # Crash path (no shutdown thread ran): refuse new outbound and start no new send while
+        # closing. Taking the lock also makes any later signal a no-op.
+        if _shutdown_started.acquire(blocking=False):
+            _shutting_down.set()
+            _outbound_queue.stop()
+        logger.info("Stopping signal-cli", extra={"timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
+        _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
+        logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
 
 
 if __name__ == "__main__":
