@@ -638,12 +638,13 @@ class ConfigPushClient:
         """Check if config has changed since last push."""
         return self._last_push_hash != self._policy.get_config_hash()
 
-    def get_mesh_status(self) -> tuple[bool, Optional[str]]:
+    def get_mesh_status(self) -> tuple[bool, Optional[str], bool]:
         """
-        Poll mesh for its current config hash.
+        Poll mesh for its current config hash and HMAC state.
 
         Returns:
-            (success, mesh_hash or None)
+            (success, mesh_hash or None, hmac_configured)
+            hmac_configured defaults to True if an older mesh omits the field.
         """
         url = f"{self._mesh_url}/config/status"
         try:
@@ -653,13 +654,13 @@ class ConfigPushClient:
             data = resp.json()
 
             if data.get("status") == "ok":
-                mesh_hash = data.get("data", {}).get("config_hash")
-                return True, mesh_hash
-            return False, None
+                mesh_data = data.get("data", {})
+                return True, mesh_data.get("config_hash"), mesh_data.get("hmac_configured", True) is not False
+            return False, None, True
 
         except Exception as exc:
             logger.debug("Failed to get mesh status", extra={"error": str(exc)})
-            return False, None
+            return False, None, True
 
     def check_mesh_sync(self) -> tuple[bool, str]:
         """
@@ -668,16 +669,17 @@ class ConfigPushClient:
         Returns:
             (in_sync, reason)
             - (True, "in_sync") - mesh has expected hash
-            - (False, "mesh_empty") - mesh has no config
+            - (False, "mesh_empty") - mesh has no config or no HMAC key
             - (False, "mesh_drift") - mesh has different hash
             - (False, "mesh_unreachable") - couldn't contact mesh
         """
-        success, mesh_hash = self.get_mesh_status()
+        success, mesh_hash, hmac_configured = self.get_mesh_status()
 
         if not success:
             return False, "mesh_unreachable"
 
-        if not mesh_hash:
+        # Mesh clears its HMAC key when Joi is stale but keeps the config hash
+        if not mesh_hash or not hmac_configured:
             return False, "mesh_empty"
 
         if mesh_hash != self._last_push_hash:
@@ -1380,9 +1382,30 @@ def _check_code_update() -> None:
     memory.set_state("code_commit", commit)
 
 
+_keepalive_stop = threading.Event()
+_keepalive_thread: Optional[threading.Thread] = None
+MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
+
+
+def _mesh_keepalive_loop(stop: threading.Event) -> None:
+    """Ping mesh /config/status every 38 s so it sees Joi as alive; re-push config if mesh lost it.
+
+    Independent of the scheduler (an LLM generation can block that for minutes).
+    """
+    while not stop.wait(MESH_KEEPALIVE_SECONDS):
+        try:
+            in_sync, reason = config_push_client.check_mesh_sync()
+            if reason in ("mesh_empty", "mesh_drift"):
+                success, result = config_push_client.push_config(force=True)
+                logger.info("Keep-alive: config pushed to mesh" if success else "Keep-alive: config push failed",
+                            extra={"reason": reason, "success": success, "action": "mesh_keepalive_push"})
+        except Exception as exc:
+            logger.debug("Keep-alive failed", extra={"error": str(exc), "action": "mesh_keepalive"})
+
+
 def startup_event():
     """Start the message queue worker and scheduler on app startup."""
-    global scheduler
+    global scheduler, _keepalive_thread
     _check_code_update()
     message_queue.start()
 
@@ -1416,6 +1439,11 @@ def startup_event():
             generate_alert_message=_generate_alert_message,
         )
         scheduler.start()
+    if config_push_client is not None:
+        _keepalive_stop.clear()
+        _keepalive_thread = threading.Thread(
+            target=_mesh_keepalive_loop, args=(_keepalive_stop,), name="mesh-keepalive", daemon=True)
+        _keepalive_thread.start()
     wind_config = _get_wind_config()
     logger.info("Joi API started", extra={
         "hmac_enabled": HMAC_ENABLED,
@@ -1431,6 +1459,7 @@ def startup_event():
 
 def shutdown_event():
     """Stop the message queue worker, scheduler, and close connections on app shutdown."""
+    _keepalive_stop.set()
     if scheduler:
         scheduler.stop()
     message_queue.stop()
