@@ -19,7 +19,10 @@ from logging_config import configure_logging
 
 # Configure structured logging early
 configure_logging()
-from forwarder import forward_to_joi, forward_document_to_joi, forward_typing, post_to_joi, set_config_state, set_routing_state
+from forwarder import (
+    forward_to_joi, forward_document_to_joi, forward_typing, pending_inbound_count, post_to_joi,
+    set_config_state, set_routing_state,
+)
 from hmac_auth import (
     InMemoryNonceStore,
     get_shared_secret,
@@ -1703,6 +1706,10 @@ def _send_rate_limit_notice(payload: Dict[str, Any]) -> None:
     if not sender:
         return
 
+    if _shutting_down.is_set():  # no new RPC while stopping: it could push signal-cli's close past the stop timeout
+        logger.debug("Skipping rate limit notice (shutting down)", extra={"action": "rate_limit_notice_skipped"})
+        return
+
     # Check cooldown - don't spam rate limit notices
     now = time.time()
 
@@ -1733,6 +1740,9 @@ def _send_rate_limit_notice(payload: Dict[str, Any]) -> None:
     with _rpc_lock:
         if _rpc is None:
             logger.warning("Cannot send rate limit notice: RPC not ready")
+            return
+        if _shutting_down.is_set():  # shutdown began while waiting for the lock
+            logger.debug("Skipping rate limit notice (shutting down)", extra={"action": "rate_limit_notice_skipped"})
             return
         try:
             _rpc.call("send", send_payload, timeout=10.0)
@@ -2017,6 +2027,11 @@ def main() -> None:
         if _shutdown_started.acquire(blocking=False):
             _shutting_down.set()
             _outbound_queue.stop()
+        elif _exit_now.is_set():  # graceful path: the forward workers are daemon threads, their backlog dies with us
+            abandoned = pending_inbound_count()
+            if abandoned > 0:
+                logger.error("Inbound messages not yet handed to Joi are lost at exit", extra={
+                    "inbound_abandoned": abandoned, "action": "inbound_abandoned_at_exit"})
         logger.info("Stopping signal-cli", extra={"timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
         _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
         logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
