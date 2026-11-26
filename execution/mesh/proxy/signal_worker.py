@@ -1786,68 +1786,77 @@ def main() -> None:
     # Start signal-cli subprocess
     _rpc = _start_signal_cli()
 
-    # Startup health check - verify signal-cli is responding
-    logger.info("Testing signal-cli connection...")
+    # From here a startup failure (SystemExit included) must not leave signal-cli to systemd:
+    # with KillMode=mixed whatever is left when this process exits gets SIGKILL at once
     try:
-        result = _rpc.call("listAccounts", {}, timeout=10.0)
-        if "error" in result:
-            raise SystemExit(f"signal-cli health check failed: {result['error']}")
-        accounts = result.get("result", [])
-        logger.info("signal-cli OK", extra={"accounts_registered": len(accounts), "action": "health_check"})
-        # Verify our account is registered
-        account_numbers = [a.get("number") for a in accounts if isinstance(a, dict)]
-        if _account not in account_numbers:
-            logger.warning("Bot account not found in registered accounts", extra={
-                "bot_account": _account,
-                "registered_accounts": account_numbers
-            })
-    except Exception as e:
-        if "SystemExit" in type(e).__name__:
-            raise
-        raise SystemExit(f"signal-cli not responding: {e}")
+        # Startup health check - verify signal-cli is responding
+        logger.info("Testing signal-cli connection...")
+        try:
+            result = _rpc.call("listAccounts", {}, timeout=10.0)
+            if "error" in result:
+                raise SystemExit(f"signal-cli health check failed: {result['error']}")
+            accounts = result.get("result", [])
+            logger.info("signal-cli OK", extra={"accounts_registered": len(accounts), "action": "health_check"})
+            # Verify our account is registered
+            account_numbers = [a.get("number") for a in accounts if isinstance(a, dict)]
+            if _account not in account_numbers:
+                logger.warning("Bot account not found in registered accounts", extra={
+                    "bot_account": _account,
+                    "registered_accounts": account_numbers
+                })
+        except Exception as e:
+            if "SystemExit" in type(e).__name__:
+                raise
+            raise SystemExit(f"signal-cli not responding: {e}")
 
-    # Test Signal server connectivity
-    logger.info("Testing Signal server connection...")
-    try:
-        result = _rpc.call("sendSyncRequest", {"account": _account}, timeout=30.0)
-        if "error" in result:
-            err = result["error"]
-            # Some errors are warnings, not fatal
-            if "not a primary device" in str(err).lower():
-                logger.info("Signal server OK (linked device)", extra={"action": "server_check"})
+        # Test Signal server connectivity
+        logger.info("Testing Signal server connection...")
+        try:
+            result = _rpc.call("sendSyncRequest", {"account": _account}, timeout=30.0)
+            if "error" in result:
+                err = result["error"]
+                # Some errors are warnings, not fatal
+                if "not a primary device" in str(err).lower():
+                    logger.info("Signal server OK (linked device)", extra={"action": "server_check"})
+                else:
+                    logger.warning("Signal server test returned error", extra={"error": str(err)})
             else:
-                logger.warning("Signal server test returned error", extra={"error": str(err)})
+                logger.info("Signal server OK (sync request successful)", extra={"action": "server_check"})
+        except Exception as e:
+            logger.warning("Signal server test failed (continuing anyway)", extra={"error": str(e)})
+
+        log_level = os.getenv("LOG_LEVEL", "INFO")
+        logger.info("Signal worker started", extra={"log_level": log_level, "action": "startup"})
+        logger.info("Waiting for config push from Joi (denying all messages)")
+        if _is_hmac_available():
+            logger.info("HMAC authentication enabled")
         else:
-            logger.info("Signal server OK (sync request successful)", extra={"action": "server_check"})
-    except Exception as e:
-        logger.warning("Signal server test failed (continuing anyway)", extra={"error": str(e)})
+            logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
 
-    log_level = os.getenv("LOG_LEVEL", "INFO")
-    logger.info("Signal worker started", extra={"log_level": log_level, "action": "startup"})
-    logger.info("Waiting for config push from Joi (denying all messages)")
-    if _is_hmac_available():
-        logger.info("HMAC authentication enabled")
-    else:
-        logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
+        # Start the status notifier (state pushes to Joi); "up" is pushed by config_sync()
+        _status_notifier = StatusNotifier(post_fn=post_to_joi, joi_alive=_joi_alive)
+        _status_notifier.start()
 
-    # Start the status notifier (state pushes to Joi); "up" is pushed by config_sync()
-    _status_notifier = StatusNotifier(post_fn=post_to_joi, joi_alive=_joi_alive)
-    _status_notifier.start()
+        # Start the outbound sender (one send at a time; waits while signal-cli is down)
+        _outbound_queue.start(
+            send_fn=_send_queued_item,
+            notify_fn=_notify_outbound_state,
+            is_ready=lambda: _rpc_healthy and _rpc is not None,
+        )
 
-    # Start the outbound sender (one send at a time; waits while signal-cli is down)
-    _outbound_queue.start(
-        send_fn=_send_queued_item,
-        notify_fn=_notify_outbound_state,
-        is_ready=lambda: _rpc_healthy and _rpc is not None,
-    )
+        # Start HTTP server in background thread
+        http_thread = threading.Thread(target=run_http_server, args=(http_port, settings.bind_host), daemon=True)
+        http_thread.start()
 
-    # Start HTTP server in background thread
-    http_thread = threading.Thread(target=run_http_server, args=(http_port, settings.bind_host), daemon=True)
-    http_thread.start()
-
-    # Start watchdog thread to monitor signal-cli health
-    watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
-    watchdog_thread.start()
+        # Start watchdog thread to monitor signal-cli health
+        watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
+        watchdog_thread.start()
+    except BaseException:
+        if _rpc is not None:
+            logger.error("Startup failed, stopping signal-cli", extra={
+                "timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
+            _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
+        raise
 
     # Short polls so the loop sees _exit_now quickly; notifications are still returned as they arrive
     poll_seconds = min(notification_wait_seconds, EXIT_CHECK_SECONDS)
