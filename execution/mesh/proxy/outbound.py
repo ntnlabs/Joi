@@ -317,6 +317,46 @@ class StatusNotifier:
             self._items.clear()
         return count
 
+    def flush(self, timeout: float) -> int:
+        """Deliver queued pushes now (shutdown): one attempt each, oldest first, until the queue
+        is empty or `timeout` seconds pass; return how many remain.
+
+        Stops at the first push Joi does not take (Joi is not answering: the rest would only use
+        up the time) and attempts nothing while Joi counts as stale. A rejected push is dropped.
+        Call stop() first so the worker does not attempt the same pushes alongside.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._cond:
+                if not self._items:
+                    return 0
+                head = self._items[0]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._alive():
+                break
+            path, payload, conversation_id, _ = head
+            result, status = "retry", None
+            try:
+                result, status = self._outcome(self._post_fn(
+                    path, payload, min(STATUS_PUSH_TIMEOUT_SECONDS, remaining), conversation_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Status push raised", extra={"error_type": type(exc).__name__, "action": "notifier_send_error"})
+            if result == "retry":
+                break
+            if result == "reject":
+                logger.error("Status push dropped", extra={
+                    "path": path,
+                    "message_id": payload.get("message_id"),
+                    "status": status,
+                    "reason": "rejected",
+                    "action": "notifier_push_dropped",
+                })
+            with self._cond:
+                if self._items and self._items[0] is head:
+                    self._items.popleft()
+        with self._cond:
+            return len(self._items)
+
     def send_now(self, path: str, payload: Dict[str, Any], timeout: float) -> bool:
         """One direct attempt, bypassing the queue (for shutdown)."""
         try:

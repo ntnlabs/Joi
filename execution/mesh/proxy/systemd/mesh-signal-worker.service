@@ -12,6 +12,10 @@ EnvironmentFile=-/etc/default/mesh-signal-worker
 ExecStart=/opt/joi/execution/mesh/proxy/run-worker.sh
 Restart=always
 RestartSec=3
+# SIGTERM reaches only the worker, which flushes its queue (20 s), tells Joi (10 s) and stops
+# signal-cli itself (15 s); whatever is left after 60 s gets SIGKILL
+KillMode=mixed
+TimeoutStopSec=60
 
 NoNewPrivileges=true
 PrivateTmp=true

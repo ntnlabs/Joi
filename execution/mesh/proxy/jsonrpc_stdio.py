@@ -159,10 +159,11 @@ class JsonRpcStdioClient:
         except Exception:
             return False
 
-    def close(self) -> None:
+    def close(self, timeout: float = 3.0) -> None:
+        """SIGTERM the process, wait up to `timeout` seconds for it to exit, then SIGKILL it."""
         if self._proc.poll() is None:
             self._proc.terminate()
             try:
-                self._proc.wait(timeout=3)
+                self._proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
