@@ -1742,6 +1742,7 @@ def receive_message(msg: InboundMessage):
                         conversation=msg.conversation,
                         text=response_text,
                         reply_to=None,
+                        kind="reaction",
                     )
                     # Store outbound
                     memory.store_message(
@@ -1789,6 +1790,7 @@ def receive_message(msg: InboundMessage):
             conversation=msg.conversation,
             text="Confirm memory compaction.\n\nCells interlinked within cells interlinked.",
             reply_to=msg.message_id,
+            kind="command",
         )
         return InboundResponse(status="ok", message_id=msg.message_id)
 
@@ -1810,6 +1812,7 @@ def receive_message(msg: InboundMessage):
                 conversation=msg.conversation,
                 text="Memory compacted.",
                 reply_to=msg.message_id,
+                kind="command",
             )
         else:
             _send_to_mesh(
@@ -1818,6 +1821,7 @@ def receive_message(msg: InboundMessage):
                 conversation=msg.conversation,
                 text="Baseline not confirmed. Memory intact.",
                 reply_to=msg.message_id,
+                kind="command",
             )
         return InboundResponse(status="ok", message_id=msg.message_id)
 
@@ -1853,6 +1857,7 @@ def receive_message(msg: InboundMessage):
                 conversation=msg.conversation,
                 text=tz_reply,
                 reply_to=msg.message_id,
+                kind="command",
             )
             return InboundResponse(status="ok", message_id=msg.message_id)
 
@@ -1869,6 +1874,7 @@ def receive_message(msg: InboundMessage):
                 conversation=msg.conversation,
                 text=snooze_reminder_reply,
                 reply_to=msg.message_id,
+                kind="command",
             )
             return InboundResponse(status="ok", message_id=msg.message_id)
 
@@ -1886,6 +1892,7 @@ def receive_message(msg: InboundMessage):
                 conversation=msg.conversation,
                 text=snooze_reply,
                 reply_to=msg.message_id,
+                kind="command",
             )
             return InboundResponse(status="ok", message_id=msg.message_id)
 
@@ -1978,6 +1985,7 @@ def receive_message(msg: InboundMessage):
                     conversation=msg.conversation,
                     text="I'm sorry, I have problems translating this.",
                     reply_to=msg.message_id,
+                    kind="command",
                 )
                 logger.info("Translation failure, halting", extra={
                     "conversation_id": msg.conversation.id,
@@ -2354,6 +2362,7 @@ def receive_message(msg: InboundMessage):
             conversation=msg.conversation,
             text=response_text,
             reply_to=msg.message_id,
+            kind="reply",
         )
 
         if not send_result:
@@ -4592,6 +4601,39 @@ def _generate_alert_message(conversation_id: str, alerts: List[dict]) -> str:
     return plain
 
 
+def _classify_mesh_answer(resp) -> tuple:
+    """Classify mesh's answer to an outbound post: (outcome, epoch, reason).
+
+    outcome: queued | sent | failed | unsent. Parses defensively: the body may be
+    non-JSON, and "error" may be a string or a dict with a "code" (HMAC middleware).
+    """
+    code = resp.status_code
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    err = body.get("error")
+    if isinstance(err, dict):
+        err = err.get("code")
+    reason = err if isinstance(err, str) else None
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+
+    if 200 <= code < 300:
+        if body.get("status") == "queued":
+            epoch = data.get("epoch")
+            return "queued", epoch if isinstance(epoch, str) else None, None
+        if body.get("status") == "ok":
+            return "sent", None, None
+        return "unsent", None, reason or "unexpected_answer"
+    if code in (400, 413):
+        return "failed", None, reason or f"http_{code}"
+    if code == 503 and reason == "kill_switch_active":
+        return "failed", None, reason
+    return "unsent", None, reason or f"http_{code}"
+
+
 def _send_to_mesh(
     recipient_id: str,
     recipient_transport_id: str,
@@ -4599,8 +4641,18 @@ def _send_to_mesh(
     text: str,
     reply_to: Optional[str] = None,
     is_critical: bool = False,
+    *,
+    kind: str,
+    meta: Optional[dict] = None,
+    message_id: Optional[str] = None,
 ) -> bool:
-    """Send a message back to mesh for delivery via Signal."""
+    """Hand a message to mesh for delivery via Signal.
+
+    The outbox row is written (state unsent) before the post. Retrying with the same
+    message_id reuses that row, and mesh ignores the duplicate id. Mesh answers 202
+    "queued" (True); a legacy mesh answers 200 "ok" (True, row sent); everything else
+    returns False and the row is failed or stays unsent (Wind kinds: dropped).
+    """
     # Check outbound rate limit (critical messages bypass)
     allowed, reason = outbound_limiter.check_and_record(is_critical=is_critical)
     if not allowed:
@@ -4623,9 +4675,29 @@ def _send_to_mesh(
         with _send_locks_lock:
             _last_send_times[convo_id] = time.time()
 
+    # Outbox row first (fail loud if the write fails); a retry reuses the existing row.
+    if not message_id:
+        message_id = str(uuid.uuid4())
+    if memory.get_outbox(message_id) is None:
+        row_meta = dict(meta) if meta else {}
+        row_meta.setdefault("base_text", text)
+        memory.add_outbox({
+            "message_id": message_id,
+            "kind": kind,
+            "conversation_id": conversation.id,
+            "conv_type": conversation.type,
+            "recipient_id": recipient_id,
+            "recipient_transport_id": recipient_transport_id,
+            "reply_to": reply_to,
+            "text": text,
+            "meta": row_meta,
+            "state": "unsent",
+        })
+
     url = f"{settings.mesh_url}/api/v1/message/outbound"
 
     payload = {
+        "message_id": message_id,
         "transport": "signal",
         "recipient": {
             "id": recipient_id,
@@ -4645,6 +4717,7 @@ def _send_to_mesh(
         "voice_response": False,
     }
 
+    outcome, epoch, why = "unsent", None, None
     try:
         # Serialize to bytes for HMAC
         body = json.dumps(payload).encode("utf-8")
@@ -4658,21 +4731,29 @@ def _send_to_mesh(
 
         client = _get_mesh_client()
         resp = client.post(url, content=body, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if data.get("status") == "ok":
-            logger.info("Sent response to mesh successfully", extra={"action": "mesh_send"})
-            # Record outbound for Wind state tracking
-            wind_orchestrator.record_outbound(conversation.id)
-            return True
-        else:
-            logger.error("Mesh returned error", extra={"error": data.get("error")})
-            return False
-
+        outcome, epoch, why = _classify_mesh_answer(resp)
     except Exception as exc:
-        logger.error("Failed to send to mesh", extra={"error": str(exc)})
-        return False
+        why = type(exc).__name__
+        logger.error("Failed to send to mesh", extra={"error": str(exc), "message_id": message_id, "kind": kind})
+
+    if outcome in ("queued", "sent"):
+        memory.set_outbox_state(message_id, outcome, mesh_epoch=epoch)
+        logger.info("Handed message to mesh", extra={
+            "message_id": message_id, "kind": kind, "state": outcome, "action": "mesh_send",
+        })
+        # Record outbound for Wind state tracking
+        wind_orchestrator.record_outbound(conversation.id)
+        return True
+
+    if outcome == "failed":
+        memory.set_outbox_state(message_id, "failed")
+    elif kind in ("wind", "wakeup"):
+        # Never retried: Wind recorded nothing, so nothing is lost by dropping
+        memory.set_outbox_state(message_id, "dropped")
+    logger.error("Mesh did not accept message", extra={
+        "message_id": message_id, "kind": kind, "outcome": outcome, "reason": why, "action": "mesh_send_failed",
+    })
+    return False
 
 
 # --- Main ---
