@@ -48,6 +48,8 @@ _workers: List[threading.Thread] = []
 _workers_started = False
 _workers_lock = threading.Lock()
 _stop_event = threading.Event()
+_in_flight = 0  # inbound items a worker is posting to Joi right now (guarded by _in_flight_lock)
+_in_flight_lock = threading.Lock()
 
 
 def _cleanup_client():
@@ -124,6 +126,7 @@ def _get_config_hash() -> Optional[str]:
 
 def _worker_loop(worker_id: int) -> None:
     """Process messages for this worker sequentially (ensures causal ordering)."""
+    global _in_flight
     q = _worker_queues[worker_id]
     while not _stop_event.is_set():
         try:
@@ -132,12 +135,24 @@ def _worker_loop(worker_id: int) -> None:
             continue
         if work_item is None:  # Shutdown signal (belt-and-suspenders)
             break
+        with _in_flight_lock:
+            _in_flight += 1
         try:
             url, payload, backend_name, secret = work_item
             _forward_sync(url, payload, backend_name, secret)
             q.task_done()
         except Exception as e:
             logger.error("Worker loop error", extra={"worker": worker_id, "error": str(e)})
+        finally:
+            with _in_flight_lock:
+                _in_flight -= 1
+
+
+def pending_inbound_count() -> int:
+    """Inbound messages not yet handed to Joi: waiting in the worker queues or being posted now."""
+    with _in_flight_lock:
+        busy = _in_flight
+    return sum(q.qsize() for q in _worker_queues) + busy
 
 
 def _init_workers() -> None:
