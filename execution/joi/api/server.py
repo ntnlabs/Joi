@@ -1961,6 +1961,18 @@ def receive_message(msg: InboundMessage):
         })
         return InboundResponse(status="ok", message_id=msg.message_id)
 
+    # A Wind/wake-up message mesh reported sent may not be recorded yet (the scheduler does
+    # it each tick): record it now, before Wind sees this reply and before its context is
+    # built. Never blocks the user's message.
+    if scheduler is not None:
+        try:
+            scheduler.record_sent_for_conversation(msg.conversation.id)
+        except Exception as exc:
+            logger.error("Could not record sent Wind messages before the reply", extra={
+                "message_id": msg.message_id, "error_type": type(exc).__name__,
+                "action": "outbox_sent_record_inbound_failed",
+            })
+
     # Timezone command: works in both DMs and groups (settings change, not conversation)
     if user_text:
         tz_reply = _handle_timezone_command(user_text, msg.conversation.id)

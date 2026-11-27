@@ -91,8 +91,11 @@ class Scheduler:
         self._translate_outbound: Optional[Callable] = None
         self._generate_alert_message: Optional[Callable] = None
         # Wind/wake-up message_ids mesh reported sent; filled by on_outbox_state (endpoint
-        # thread), drained by _tick so all Wind state work stays on the scheduler thread
+        # thread, no DB work there), drained by _tick on the scheduler thread
         self._sent_outbox_ids: "queue.Queue[str]" = queue.Queue()
+        # Held while a row's "sent" actions run: the scheduler drain and the inbound path
+        # (record_sent_for_conversation) may both reach the same row
+        self._sent_actions_lock = threading.RLock()
 
     def set_dependencies(
         self,
@@ -856,8 +859,9 @@ class Scheduler:
         """Called by the status endpoint (FastAPI threadpool) for every push while a row is sent/delivered/read.
 
         Only queues the message_id of a Wind/wake-up row: its "sent" actions run on the
-        scheduler thread in the next tick (_handle_sent_outbox), where all Wind state work
-        happens. Duplicates are normal (receipts, mesh retries); the claim runs them once.
+        scheduler thread in the next tick (_handle_sent_outbox), or earlier if the user writes
+        first (record_sent_for_conversation). Duplicates are normal (receipts, mesh retries);
+        the claim runs them once.
         """
         if row.get("kind") in ("wind", "wakeup") and row.get("state") in ("sent", "delivered", "read"):
             self._sent_outbox_ids.put(row["message_id"])
@@ -871,34 +875,59 @@ class Scheduler:
                 return
             self._run_sent_actions(message_id)
 
-    def _run_sent_actions(self, message_id: str) -> None:
-        """Record a Wind/wake-up message as sent, once: only the caller that wins the claim runs it.
+    def record_sent_for_conversation(self, conversation_id: str) -> int:
+        """Record this conversation's Wind/wake-up messages mesh reported sent but not recorded yet.
 
-        Scheduler thread only. The first arrival at sent, delivered or read wins (a receipt can
-        overtake the sent push; a late sent after dropped counts too). An error is logged and
-        not retried: the claim is already taken. Logs ids only.
+        Called by the inbound path before a user message is handled, so a reply that arrives
+        before the next tick finds the message in history and its topic awaiting a response.
+        The lock waits for a drain already running the same row; the claim keeps it once.
+        Returns how many messages it recorded.
         """
         if not self._memory:
-            return
-        row = self._memory.get_outbox(message_id)
-        if row is None or row["kind"] not in ("wind", "wakeup"):
-            return
-        if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
-            return
-        try:
-            if row["kind"] == "wind":
-                self._on_wind_sent(row)
-            else:
-                self._on_wakeup_sent(row)
-        except Exception as e:
-            logger.error("Outbox: sent actions failed, not retried", extra={
-                "message_id": message_id, "kind": row["kind"], "error_type": type(e).__name__,
-                "action": "outbox_sent_actions_failed",
+            return 0
+        recorded = 0
+        with self._sent_actions_lock:
+            for row in self._memory.get_unrecorded_sent(conversation_id):
+                if self._run_sent_actions(row["message_id"]):
+                    recorded += 1
+        if recorded:
+            logger.info("Outbox: sent messages recorded before the reply", extra={
+                "count": recorded, "action": "outbox_sent_recorded_on_inbound",
             })
-            return
+        return recorded
+
+    def _run_sent_actions(self, message_id: str) -> bool:
+        """Record a Wind/wake-up message as sent, once: only the caller that wins the claim runs it.
+
+        Runs on the scheduler thread (drain, legacy "ok" at the send) and on the inbound path
+        (record_sent_for_conversation), under _sent_actions_lock. The first arrival at sent,
+        delivered or read wins (a receipt can overtake the sent push; a late sent after dropped
+        counts too). An error is logged and not retried: the claim is already taken. Logs ids
+        only. True when this call recorded the message.
+        """
+        if not self._memory:
+            return False
+        with self._sent_actions_lock:
+            row = self._memory.get_outbox(message_id)
+            if row is None or row["kind"] not in ("wind", "wakeup"):
+                return False
+            if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
+                return False
+            try:
+                if row["kind"] == "wind":
+                    self._on_wind_sent(row)
+                else:
+                    self._on_wakeup_sent(row)
+            except Exception as e:
+                logger.error("Outbox: sent actions failed, not retried", extra={
+                    "message_id": message_id, "kind": row["kind"], "error_type": type(e).__name__,
+                    "action": "outbox_sent_actions_failed",
+                })
+                return False
         logger.info("Outbox: message recorded as sent", extra={
             "message_id": message_id, "kind": row["kind"], "state": row["state"], "action": "outbox_sent_recorded",
         })
+        return True
 
     @staticmethod
     def _sent_at_ms(row: dict) -> int:
@@ -1111,7 +1140,7 @@ class Scheduler:
         original_en = message_text
         message_text = self._translate_if_needed(message_text, conversation_id)
 
-        # Nothing is recorded here: the wake-up stays scheduled until mesh reports it sent
+        # Nothing is recorded here: a queued wake-up stays scheduled until mesh reports it sent
         # (_on_wakeup_sent); while it is queued, _should_send_wakeup_for holds the next one back
         message_id = uuid.uuid4().hex
         success = self._send_to_mesh(
@@ -1127,6 +1156,10 @@ class Scheduler:
         )
         if success:
             self._run_sent_actions(message_id)  # a legacy mesh answers "ok" once sent: record now
+        else:
+            # Mesh did not take it (dropped, failed or rate limited): give this wake-up up as
+            # before, but record nothing else (it was not sent)
+            self._wind_orchestrator.state_manager.update_state(conversation_id, wakeup_send_at=None)
 
         logger.info("Wake-up proactive sent", extra={
             "conversation_id": conversation_id,
