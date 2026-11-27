@@ -580,7 +580,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     mesh_epoch TEXT,
     signal_timestamp INTEGER,
     created_at INTEGER NOT NULL,          -- epoch ms
-    updated_at INTEGER NOT NULL           -- epoch ms
+    updated_at INTEGER NOT NULL,          -- epoch ms
+    sent_handled_at INTEGER               -- epoch ms; Wind/wake-up "sent" actions ran (once)
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state);
 
@@ -2581,6 +2582,22 @@ class MemoryStore:
             (conversation_id, cutoff),
         ).fetchone()
         return row is not None
+
+    def claim_sent_actions(self, message_id: str, now_ms: int) -> bool:
+        """Take the one-time right to run a row's "sent" actions (Wind/wake-up records).
+
+        True for exactly one caller, and only once the row is sent/delivered/read.
+        """
+        conn = self._connect()
+        cur = conn.execute(
+            """
+            UPDATE outbox SET sent_handled_at = ?
+            WHERE message_id = ? AND sent_handled_at IS NULL AND state IN ('sent', 'delivered', 'read')
+            """,
+            (now_ms, message_id),
+        )
+        conn.commit()
+        return cur.rowcount == 1
 
     def drop_stale_in_flight(self, before_ms: int) -> int:
         """queued/stalled rows not updated since before_ms become dropped. Returns the count."""

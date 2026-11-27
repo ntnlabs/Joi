@@ -315,6 +315,20 @@ class WindOrchestrator:
         # Only check conversations in allowlist
         for conversation_id in self.config.allowlist:
             try:
+                # The last Wind/wake-up message is still on its way (queued/stalled at mesh):
+                # nothing is recorded until it is sent, so wait instead of firing again
+                if self.memory is not None and self.memory.has_wind_in_flight(conversation_id):
+                    threshold = self.config.impulse_threshold
+                    self.decision_logger.log_decision(
+                        conversation_id=conversation_id,
+                        eligible=False,
+                        decision="skip",
+                        impulse_score=0.0,
+                        threshold=threshold,
+                        skip_reason="in_flight",
+                    )
+                    results.append((conversation_id, False, "in_flight", None, 0.0, 0.0, 0.0, threshold))
+                    continue
                 should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold = self.check_impulse(conversation_id, now)
                 results.append((conversation_id, should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold))
             except sqlite3.DatabaseError as e:

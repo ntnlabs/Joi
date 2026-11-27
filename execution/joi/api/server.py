@@ -1612,8 +1612,16 @@ def _apply_message_status(payload: Optional[dict]) -> Tuple[int, dict]:
                    "previous": before["state"], "stored": row["state"] if row else None,
                    "reason": reason, "action": "mesh_status",
                })
-    if changed and scheduler is not None:
-        scheduler.on_outbox_state(row, state)
+    # Every push while the row is sent/delivered/read reaches the hook, changed or not (a mesh
+    # retry after an error must still get there); the hook runs Wind's records only once
+    if scheduler is not None and row is not None and row["state"] in ("sent", "delivered", "read"):
+        try:
+            scheduler.on_outbox_state(row, state)
+        except Exception as exc:
+            logger.error("Delivery state hook failed", extra={
+                "message_id": message_id, "kind": before["kind"], "state": state,
+                "error_type": type(exc).__name__, "action": "mesh_status_hook_failed",
+            })
     return 200, {"status": "ok"}
 
 
