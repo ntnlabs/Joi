@@ -18,6 +18,11 @@ _TICKS_CONFIG_SYNC = 10      # Config sync every ~10 minutes
 _TICKS_HOURLY = 60           # Maintenance tasks every ~1 hour
 _TICKS_MEMBERSHIP = 15       # Membership cache check every ~15 minutes
 
+# Outbox (messages handed to mesh)
+_UNSENT_RETRY_MINUTES = 30       # an unsent row is re-posted each tick this long, then dropped
+_IN_FLIGHT_GIVE_UP_MINUTES = 20  # queued/stalled with no update this long: dropped (mesh gives up at 15)
+_OUTBOX_RETENTION_DAYS = 7       # final rows are purged after this
+
 
 def _tamper_alert_deadline() -> float:
     """Seconds the tamper alert may delay the stop: JOI_TAMPER_ALERT_DEADLINE_SECONDS, 1-5.
@@ -280,6 +285,9 @@ class Scheduler:
 
         # Deliver Joi's alerts (code update, tamper) first, highest priority
         self._deliver_alerts()
+
+        # Re-post messages mesh did not take (after the alerts, so those keep priority)
+        self._retry_unsent_outbox()
 
         # Low-priority maintenance tasks every ~1 hour
         if self._tick_count % _TICKS_HOURLY == 0:
@@ -828,6 +836,61 @@ class Scheduler:
                 self._memory.update_translated_text(msg_id, f"[JOI-ALERT] {original_en}")
             logger.info("Alert delivered", extra={"kinds": kinds, "count": len(batch), "action": "alert_delivered"})
 
+    def on_outbox_state(self, row: dict, state: str) -> None:
+        """Called by the status endpoint when a push from mesh changed an outbox row's state.
+
+        No-op for now: filled by Task 7 (the "sent" actions when a row first reaches
+        sent/delivered/read).
+        """
+
+    def _retry_unsent_outbox(self) -> None:
+        """Each tick: drop rows silent in flight, then re-post young unsent rows (same id).
+
+        queued/stalled rows not updated for 20 min become dropped (a late sent is still
+        accepted). unsent rows younger than 30 min are re-posted with the same message_id so
+        mesh can dedupe; older ones become dropped and are resent by mesh's next "up".
+        Wind/wake-up rows are never re-posted. Stops at the first re-post mesh still does not
+        take, so an unreachable mesh costs one attempt per tick. Logs ids and counts only.
+        """
+        if not self._memory or not self._send_to_mesh:
+            return
+        now_ms = int(time.time() * 1000)
+        stale = self._memory.drop_stale_in_flight(now_ms - _IN_FLIGHT_GIVE_UP_MINUTES * 60 * 1000)
+        if stale:
+            logger.warning("Outbox: in-flight messages silent too long, marked dropped", extra={
+                "count": stale, "action": "outbox_drop_stale",
+            })
+        retry_since = now_ms - _UNSENT_RETRY_MINUTES * 60 * 1000
+        for row in self._memory.get_outbox_in_states(["unsent"]):
+            message_id, kind = row["message_id"], row["kind"]
+            if row["created_at"] < retry_since:
+                after = self._memory.set_outbox_state(message_id, "dropped")
+                if after is not None and after["state"] == "dropped":
+                    logger.warning("Outbox: unsent too long, marked dropped", extra={
+                        "message_id": message_id, "kind": kind, "action": "outbox_unsent_dropped",
+                    })
+                continue
+            if kind in ("wind", "wakeup"):
+                continue
+            self._send_to_mesh(
+                recipient_id=row["recipient_id"],
+                recipient_transport_id=row["recipient_transport_id"],
+                conversation=self._InboundConversation(type=row["conv_type"], id=row["conversation_id"]),
+                text=row["text"],
+                reply_to=row["reply_to"],
+                is_critical=kind in ("alert", "tamper"),
+                kind=kind,
+                meta=row["meta"],
+                message_id=message_id,
+            )
+            after = self._memory.get_outbox(message_id)
+            state = after["state"] if after else None
+            logger.info("Outbox: unsent message re-posted", extra={
+                "message_id": message_id, "kind": kind, "state": state, "action": "outbox_retry",
+            })
+            if state == "unsent":
+                break  # mesh still not taking messages: try the rest next tick
+
     def _send_wakeup_proactive(self, conversation_id: str, now: datetime, tz=None) -> None:
         """Send the scheduled proactive re-engagement message after long silence."""
         logger.info("Sending wake-up proactive", extra={
@@ -966,6 +1029,13 @@ class Scheduler:
                 self._memory.purge_old_quiet_samples(keep_days=60)
             except Exception as e:
                 logger.warning("Global daily tasks: quiet samples purge failed", extra={"error": str(e)})
+            try:
+                cutoff_ms = int(now.timestamp() * 1000) - _OUTBOX_RETENTION_DAYS * 86400 * 1000
+                purged = self._memory.purge_outbox(cutoff_ms)
+                if purged:
+                    logger.info("Purged old outbox rows", extra={"count": purged, "action": "purge_outbox"})
+            except Exception as e:
+                logger.warning("Global daily tasks: outbox purge failed", extra={"error": str(e)})
         try:
             deleted = self._wind_orchestrator.decision_logger.cleanup_old_logs(days=30)
             if deleted:
