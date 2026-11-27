@@ -4926,10 +4926,16 @@ def _resend_outbox_row(row: dict) -> None:
     second copy. Call only from _run_resend_pass (under _resend_pass_lock): resent is set
     nowhere else, so a claimed state of resent is this call's own. The label is built from
     meta.base_text (the original text), so a resend of a resend carries one label.
+    The 24 h limit counts from the first copy (meta.first_created_at, carried along every
+    resend), so a chain of resends across mesh restarts cannot go on forever.
     Resends are not stored in the message history.
     """
     old_id, kind = row["message_id"], row["kind"]
-    if row["created_at"] < int(time.time() * 1000) - RESEND_MAX_AGE_HOURS * 3600 * 1000:
+    meta = dict(row.get("meta") or {})
+    first_created_at = meta.get("first_created_at")
+    if isinstance(first_created_at, bool) or not isinstance(first_created_at, int):
+        first_created_at = row["created_at"]  # the first copy itself
+    if first_created_at < int(time.time() * 1000) - RESEND_MAX_AGE_HOURS * 3600 * 1000:
         after = memory.set_outbox_state(old_id, "failed")
         if after is not None and after["state"] == "failed":
             logger.warning("Lost message too old to resend, marked failed", extra={
@@ -4946,7 +4952,6 @@ def _resend_outbox_row(row: dict) -> None:
                 })
         return
 
-    meta = dict(row.get("meta") or {})
     base_text = meta.get("base_text") or row["text"]
     if kind in ("reminder", "note_reminder"):
         due_local = meta.get("due_local")
@@ -4969,7 +4974,7 @@ def _resend_outbox_row(row: dict) -> None:
 
     new_id = str(uuid.uuid4())
     text = label + base_text
-    new_meta = {**meta, "resend_of": old_id, "base_text": base_text}
+    new_meta = {**meta, "resend_of": old_id, "base_text": base_text, "first_created_at": first_created_at}
     # Written before the post: if the post does not get through, the outbox retries it
     memory.add_outbox({
         "message_id": new_id,
