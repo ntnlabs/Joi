@@ -2599,6 +2599,18 @@ class MemoryStore:
         conn.commit()
         return cur.rowcount == 1
 
+    def get_unrecorded_sent(self, conversation_id: str) -> List[Dict[str, Any]]:
+        """Wind/wake-up rows of a conversation that reached sent/delivered/read but are not recorded yet."""
+        rows = self._connect().execute(
+            """
+            SELECT * FROM outbox WHERE conversation_id = ? AND kind IN ('wind', 'wakeup')
+              AND state IN ('sent', 'delivered', 'read') AND sent_handled_at IS NULL
+            ORDER BY created_at
+            """,
+            (conversation_id,),
+        ).fetchall()
+        return [self._outbox_row(r) for r in rows]
+
     def drop_stale_in_flight(self, before_ms: int) -> int:
         """queued/stalled rows not updated since before_ms become dropped. Returns the count."""
         conn = self._connect()
