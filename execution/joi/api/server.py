@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -1560,6 +1561,111 @@ def typing_inbound(req: TypingInboundRequest):
     if wind_orchestrator:
         wind_orchestrator.state_manager.record_typing(req.conversation_id)
     return {"status": "ok"}
+
+
+# --- Delivery states pushed by mesh (HMAC-checked by the middleware) ---
+# Mesh retries a push on 401/403/408/429/5xx or a timeout (5 s) and drops it on any other
+# 4xx, so these answer fast, 400 only for a malformed body and 200 for everything else.
+
+_MESH_PUSH_STATES = ("stalled", "sent", "delivered", "read", "failed")
+_status_push_lock = threading.Lock()  # one status push at a time, so "did the state change" is exact
+
+
+def _push_payload(raw: bytes) -> Optional[dict]:
+    """The push body as a dict, or None if it is not a JSON object."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _apply_message_status(payload: Optional[dict]) -> Tuple[int, dict]:
+    """Apply one state push to the outbox row; (http status, body)."""
+    if payload is None:
+        return 400, {"status": "error", "error": "invalid_json"}
+    message_id = payload.get("message_id")
+    state = payload.get("state")
+    if not isinstance(message_id, str) or not message_id:
+        return 400, {"status": "error", "error": "invalid_message_id"}
+    if not isinstance(state, str) or state not in _MESH_PUSH_STATES:
+        return 400, {"status": "error", "error": "invalid_state"}
+    signal_ts = payload.get("signal_timestamp")
+    if isinstance(signal_ts, bool) or not isinstance(signal_ts, int):
+        signal_ts = None
+    reason = payload.get("reason")
+    reason = reason[:64] if isinstance(reason, str) else None
+
+    with _status_push_lock:
+        before = memory.get_outbox(message_id)
+        if before is None:
+            # Mesh may outlive a Joi DB reset; nothing to update
+            logger.info("Status push for an unknown message", extra={
+                "message_id": message_id[:128], "state": state, "action": "mesh_status_unknown",
+            })
+            return 200, {"status": "ok"}
+        row = memory.set_outbox_state(message_id, state, signal_timestamp=signal_ts)
+    changed = row is not None and row["state"] == state and before["state"] != state
+    logger.log(logging.INFO if changed else logging.DEBUG,
+               "Delivery state pushed" if changed else "Delivery state push not applied", extra={
+                   "message_id": message_id, "kind": before["kind"], "state": state,
+                   "previous": before["state"], "stored": row["state"] if row else None,
+                   "reason": reason, "action": "mesh_status",
+               })
+    if changed and scheduler is not None:
+        scheduler.on_outbox_state(row, state)
+    return 200, {"status": "ok"}
+
+
+def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
+    """shutting_down: the listed rows become dropped. up: start the resend pass, answer at once."""
+    if payload is None:
+        return 400, {"status": "error", "error": "invalid_json"}
+    event = payload.get("event")
+    epoch = payload.get("epoch")
+    if event == "shutting_down":
+        unsent = payload.get("unsent")
+        if not isinstance(unsent, list):
+            return 400, {"status": "error", "error": "invalid_unsent"}
+        dropped = kept = unknown = 0
+        for message_id in unsent:
+            if not isinstance(message_id, str) or not message_id:
+                unknown += 1
+                continue
+            row = memory.set_outbox_state(message_id, "dropped")
+            if row is None:
+                unknown += 1
+            elif row["state"] == "dropped":
+                dropped += 1
+            else:
+                kept += 1  # already sent (or final): stays as it is
+        logger.warning("Mesh shutting down: unsent messages marked dropped", extra={
+            "dropped": dropped, "kept": kept, "unknown": unknown, "action": "mesh_shutting_down",
+        })
+        return 200, {"status": "ok"}
+    if event == "up":
+        if not isinstance(epoch, str) or not epoch:
+            return 400, {"status": "error", "error": "invalid_epoch"}
+        _start_resend_pass(epoch)
+        logger.info("Mesh up: resend pass started", extra={"epoch": epoch[:8], "action": "mesh_up"})
+        return 200, {"status": "ok"}
+    return 400, {"status": "error", "error": "invalid_event"}
+
+
+@app.post("/api/v1/message/status")
+async def mesh_message_status(request: Request):
+    """Mesh pushes a delivery state: {message_id, state, signal_timestamp, reason}."""
+    payload = _push_payload(await request.body())
+    code, body = await run_in_threadpool(_apply_message_status, payload)
+    return JSONResponse(status_code=code, content=body)
+
+
+@app.post("/api/v1/mesh/lifecycle")
+async def mesh_lifecycle(request: Request):
+    """Mesh pushes a lifecycle event: {event: up|shutting_down, epoch, unsent: [ids]}."""
+    payload = _push_payload(await request.body())
+    code, body = await run_in_threadpool(_apply_mesh_lifecycle, payload)
+    return JSONResponse(status_code=code, content=body)
 
 
 @app.post("/api/v1/document/ingest", response_model=DocumentIngestResponse)
@@ -4656,12 +4762,20 @@ def _send_to_mesh(
     outbox re-posts it with the same id, so callers must not send again themselves.
     Returns False only for failed (mesh refused for good) and for Wind/wake-up rows,
     which become dropped.
+
+    A row already in the outbox (a re-post, or a resend written by _resend_outbox_row)
+    skips the outbound rate limit: the message was counted when it was first sent.
     """
+    if not message_id:
+        message_id = str(uuid.uuid4())
+    known = memory.get_outbox(message_id) is not None
+
     # Check outbound rate limit (critical messages bypass)
-    allowed, reason = outbound_limiter.check_and_record(is_critical=is_critical)
-    if not allowed:
-        logger.warning("Outbound blocked by rate limit", extra={"reason": reason})
-        return False
+    if not known:
+        allowed, reason = outbound_limiter.check_and_record(is_critical=is_critical)
+        if not allowed:
+            logger.warning("Outbound blocked by rate limit", extra={"reason": reason})
+            return False
 
     # Enforce cooldown between sends to same conversation
     # Uses per-conversation locks so different conversations don't block each other
@@ -4680,9 +4794,7 @@ def _send_to_mesh(
             _last_send_times[convo_id] = time.time()
 
     # Outbox row first (fail loud if the write fails); a retry reuses the existing row.
-    if not message_id:
-        message_id = str(uuid.uuid4())
-    if memory.get_outbox(message_id) is None:
+    if not known:
         row_meta = dict(meta) if meta else {}
         row_meta.setdefault("base_text", text)
         memory.add_outbox({
@@ -4764,6 +4876,129 @@ def _send_to_mesh(
         "message_id": message_id, "kind": kind, "outcome": outcome, "reason": why, "action": "mesh_send_failed",
     })
     return False
+
+
+# --- Resend what mesh lost (on its "up") ---
+
+RESEND_MAX_AGE_HOURS = 24  # a never-sent message older than this is marked failed, not resent
+_resend_pass_lock = threading.Lock()  # one resend pass at a time; an overlapping "up" waits
+_mesh_up_epoch: Optional[str] = None  # epoch of the newest "up"; every pass resolves against it
+_resend_thread: Optional[threading.Thread] = None  # the newest pass thread
+
+
+def _start_resend_pass(epoch: str) -> threading.Thread:
+    """Remember the newest mesh epoch and resolve lost rows in a background thread."""
+    global _mesh_up_epoch, _resend_thread
+    _mesh_up_epoch = epoch
+    thread = threading.Thread(target=_run_resend_pass, name="mesh-resend", daemon=True)
+    _resend_thread = thread
+    thread.start()
+    return thread
+
+
+def _run_resend_pass() -> None:
+    """Resolve every row mesh lost: queued/stalled from another epoch, and every dropped row.
+
+    Uses the newest "up" epoch, read under the lock, so a pass that waited for an earlier one
+    never resends what mesh accepted in its current epoch.
+    """
+    with _resend_pass_lock:
+        epoch = _mesh_up_epoch
+        try:
+            rows = memory.get_outbox_in_states(["queued", "stalled", "dropped"])
+            lost = [r for r in rows if r["state"] == "dropped" or r["mesh_epoch"] != epoch]
+            for row in lost:
+                _resend_outbox_row(row)
+        except Exception as exc:
+            # Rows not handled stay dropped/queued: the next "up" (or the 20 min rule) picks them up
+            logger.error("Resend pass failed", extra={
+                "error_type": type(exc).__name__, "error": str(exc), "action": "mesh_resend_error",
+            })
+            return
+        logger.info("Resend pass done", extra={"rows": len(lost), "epoch": (epoch or "")[:8], "action": "mesh_resend_done"})
+
+
+def _resend_outbox_row(row: dict) -> None:
+    """Resolve one row that never reached sent: resend it, or mark it failed/dropped.
+
+    Claim before send: the old row moves first (one atomic update) and the new row is
+    written and posted only if that move applied, so a late status push never makes a
+    second copy. Call only from _run_resend_pass (under _resend_pass_lock): resent is set
+    nowhere else, so a claimed state of resent is this call's own. The label is built from
+    meta.base_text (the original text), so a resend of a resend carries one label.
+    Resends are not stored in the message history.
+    """
+    old_id, kind = row["message_id"], row["kind"]
+    if row["created_at"] < int(time.time() * 1000) - RESEND_MAX_AGE_HOURS * 3600 * 1000:
+        after = memory.set_outbox_state(old_id, "failed")
+        if after is not None and after["state"] == "failed":
+            logger.warning("Lost message too old to resend, marked failed", extra={
+                "message_id": old_id, "kind": kind, "action": "mesh_resend_too_old",
+            })
+        return
+    if kind in ("wind", "wakeup"):
+        # Never resent: Wind recorded nothing yet, so nothing happened
+        if row["state"] != "dropped":
+            after = memory.set_outbox_state(old_id, "dropped")
+            if after is not None and after["state"] == "dropped":
+                logger.info("Lost Wind message dropped, not resent", extra={
+                    "message_id": old_id, "kind": kind, "action": "mesh_resend_wind_dropped",
+                })
+        return
+
+    meta = dict(row.get("meta") or {})
+    base_text = meta.get("base_text") or row["text"]
+    if kind in ("reminder", "note_reminder"):
+        due_local = meta.get("due_local")
+        if due_local:
+            label = f"[Delayed: Joi's reminder for {due_local}, held up when she stopped] "
+        else:
+            label = "[Delayed: Joi's reminder, held up when she stopped] "
+    elif kind in ("alert", "tamper"):
+        label = ""
+    else:  # reply, reaction, command
+        label = "[Delayed: this was on its way when Joi stopped]\n"
+
+    claimed = memory.set_outbox_state(old_id, "resent")
+    if claimed is None or claimed["state"] != "resent":
+        logger.info("Lost message resolved meanwhile, not resent", extra={
+            "message_id": old_id, "kind": kind, "state": claimed["state"] if claimed else None,
+            "action": "mesh_resend_skipped",
+        })
+        return
+
+    new_id = str(uuid.uuid4())
+    text = label + base_text
+    new_meta = {**meta, "resend_of": old_id, "base_text": base_text}
+    # Written before the post: if the post does not get through, the outbox retries it
+    memory.add_outbox({
+        "message_id": new_id,
+        "kind": kind,
+        "conversation_id": row["conversation_id"],
+        "conv_type": row["conv_type"],
+        "recipient_id": row["recipient_id"],
+        "recipient_transport_id": row["recipient_transport_id"],
+        "reply_to": row.get("reply_to"),
+        "text": text,
+        "meta": new_meta,
+        "state": "unsent",
+    })
+    _send_to_mesh(
+        recipient_id=row["recipient_id"],
+        recipient_transport_id=row["recipient_transport_id"],
+        conversation=InboundConversation(type=row["conv_type"], id=row["conversation_id"]),
+        text=text,
+        reply_to=row.get("reply_to"),
+        is_critical=kind in ("alert", "tamper"),
+        kind=kind,
+        meta=new_meta,
+        message_id=new_id,
+    )
+    after = memory.get_outbox(new_id)
+    logger.info("Lost message resent", extra={
+        "message_id": new_id, "resend_of": old_id, "kind": kind,
+        "state": after["state"] if after else None, "action": "mesh_resend",
+    })
 
 
 # --- Main ---
