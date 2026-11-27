@@ -2,6 +2,7 @@
 
 import logging
 import os
+import queue
 import random
 import time
 import threading
@@ -89,6 +90,9 @@ class Scheduler:
         self._message_queue = None
         self._translate_outbound: Optional[Callable] = None
         self._generate_alert_message: Optional[Callable] = None
+        # Wind/wake-up message_ids mesh reported sent; filled by on_outbox_state (endpoint
+        # thread), drained by _tick so all Wind state work stays on the scheduler thread
+        self._sent_outbox_ids: "queue.Queue[str]" = queue.Queue()
 
     def set_dependencies(
         self,
@@ -236,6 +240,13 @@ class Scheduler:
             if stored:
                 self._last_global_tasks_date = stored
 
+        # Wind/wake-up rows mesh reported sent before a restart, not recorded yet (the
+        # queue filled by on_outbox_state lives in memory): the first tick records them
+        if self._memory:
+            for row in self._memory.get_outbox_in_states(["sent", "delivered", "read"]):
+                if row["kind"] in ("wind", "wakeup") and row.get("sent_handled_at") is None:
+                    self._sent_outbox_ids.put(row["message_id"])
+
         logger.info("Scheduler active", extra={"first_tick_in_seconds": self._interval})
 
         while self._running:
@@ -282,6 +293,9 @@ class Scheduler:
 
         # Tamper detection every tick (SHA256 is cheap)
         self._check_tamper()
+
+        # Record Wind/wake-up messages mesh reported sent (before Wind runs again below)
+        self._handle_sent_outbox()
 
         # Deliver Joi's alerts (code update, tamper) first, highest priority
         self._deliver_alerts()
@@ -756,6 +770,8 @@ class Scheduler:
             return False
         if now < state.wakeup_send_at:
             return False
+        if self._memory and self._memory.has_wind_in_flight(conversation_id):
+            return False  # the last Wind/wake-up message is still on its way
         return not self._in_quiet_hours(conversation_id, now, tz)
 
     def _in_quiet_hours(self, conversation_id: str, now: datetime, tz=None) -> bool:
@@ -837,11 +853,154 @@ class Scheduler:
             logger.info("Alert delivered", extra={"kinds": kinds, "count": len(batch), "action": "alert_delivered"})
 
     def on_outbox_state(self, row: dict, state: str) -> None:
-        """Called by the status endpoint when a push from mesh changed an outbox row's state.
+        """Called by the status endpoint (FastAPI threadpool) for every push while a row is sent/delivered/read.
 
-        No-op for now: filled by Task 7 (the "sent" actions when a row first reaches
-        sent/delivered/read).
+        Only queues the message_id of a Wind/wake-up row: its "sent" actions run on the
+        scheduler thread in the next tick (_handle_sent_outbox), where all Wind state work
+        happens. Duplicates are normal (receipts, mesh retries); the claim runs them once.
         """
+        if row.get("kind") in ("wind", "wakeup") and row.get("state") in ("sent", "delivered", "read"):
+            self._sent_outbox_ids.put(row["message_id"])
+
+    def _handle_sent_outbox(self) -> None:
+        """Each tick: run the "sent" actions of every Wind/wake-up row queued by on_outbox_state."""
+        while True:
+            try:
+                message_id = self._sent_outbox_ids.get_nowait()
+            except queue.Empty:
+                return
+            self._run_sent_actions(message_id)
+
+    def _run_sent_actions(self, message_id: str) -> None:
+        """Record a Wind/wake-up message as sent, once: only the caller that wins the claim runs it.
+
+        Scheduler thread only. The first arrival at sent, delivered or read wins (a receipt can
+        overtake the sent push; a late sent after dropped counts too). An error is logged and
+        not retried: the claim is already taken. Logs ids only.
+        """
+        if not self._memory:
+            return
+        row = self._memory.get_outbox(message_id)
+        if row is None or row["kind"] not in ("wind", "wakeup"):
+            return
+        if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
+            return
+        try:
+            if row["kind"] == "wind":
+                self._on_wind_sent(row)
+            else:
+                self._on_wakeup_sent(row)
+        except Exception as e:
+            logger.error("Outbox: sent actions failed, not retried", extra={
+                "message_id": message_id, "kind": row["kind"], "error_type": type(e).__name__,
+                "action": "outbox_sent_actions_failed",
+            })
+            return
+        logger.info("Outbox: message recorded as sent", extra={
+            "message_id": message_id, "kind": row["kind"], "state": row["state"], "action": "outbox_sent_recorded",
+        })
+
+    @staticmethod
+    def _sent_at_ms(row: dict) -> int:
+        """When the message went out: Signal's timestamp from mesh's sent push, else the queue time."""
+        ts = row.get("signal_timestamp")
+        return ts if isinstance(ts, int) and ts > 0 else row["created_at"]
+
+    def _on_wind_sent(self, row: dict) -> None:
+        """A Wind message reached sent: what _check_wind_impulse did right after a successful send."""
+        conv_id = row["conversation_id"]
+        meta = row["meta"]
+        message_text = row["text"]
+        original_en = meta.get("original_en", message_text)
+        # read everything first, so a broken row fails before anything is written
+        topic_id = meta["topic_id"]
+        score = meta["impulse_score"]
+        accumulated_impulse = meta["accumulated_impulse"]
+        threshold_offset = meta["threshold_offset"]
+        threshold = meta["threshold"]
+        topic = self._wind_orchestrator.topic_manager.get_topic_by_id(topic_id)
+
+        # Generate message_id for tracking
+        message_id = str(uuid.uuid4())
+
+        # Store outbound message in memory first
+        self._memory.store_message(
+            message_id=message_id,
+            direction="outbound",
+            content_type="text",
+            content_text=f"[JOI-WIND] {message_text}",
+            timestamp=self._sent_at_ms(row),
+            conversation_id=conv_id,
+        )
+
+        # Store English original for LLM context
+        if message_text != original_en:
+            self._memory.update_translated_text(message_id, f"[JOI-WIND] {original_en}")
+
+        if topic is not None:
+            # Record successful send with message_id for engagement tracking
+            self._wind_orchestrator.record_proactive_sent(
+                conversation_id=conv_id,
+                topic=topic,
+                impulse_score=score,
+                message_text=message_text,
+                message_id=message_id,
+                accumulated_impulse=accumulated_impulse,
+                threshold_offset=threshold_offset,
+                threshold=threshold,
+            )
+        else:
+            # Topic deleted while the message was on its way: still count the proactive
+            # (cooldown, daily cap, unanswered streak), there is no topic left to mark
+            logger.warning("Wind: topic gone before the message was sent", extra={
+                "message_id": row["message_id"], "topic_id": topic_id, "action": "wind_sent_topic_gone",
+            })
+            self._wind_orchestrator.state_manager.record_proactive_sent(conv_id)
+
+        # Acknowledge any pending shh-resume notice (delivered by Task 3 injection).
+        self._ack_snooze_resume(conv_id)
+
+        # Mark this calendar day's first-of-day Wind as used; the read-side
+        # auto-resets across calendar days, end-of-day reset clears within day.
+        self._wind_orchestrator.state_manager.update_state(
+            conv_id,
+            morning_message_sent=True,
+        )
+
+    def _on_wakeup_sent(self, row: dict) -> None:
+        """A wake-up message reached sent: what _send_wakeup_proactive did right after a successful send."""
+        conversation_id = row["conversation_id"]
+        message_text = row["text"]
+        original_en = row["meta"].get("original_en", message_text)
+        sent_ms = self._sent_at_ms(row)
+        sent_at = datetime.fromtimestamp(sent_ms / 1000, tz=timezone.utc)
+
+        msg_id = str(uuid.uuid4())
+        self._memory.store_message(
+            message_id=msg_id,
+            direction="outbound",
+            content_type="text",
+            content_text=f"[JOI-WAKEUP] {message_text}",
+            timestamp=sent_ms,
+            conversation_id=conversation_id,
+        )
+        if message_text != original_en:
+            self._memory.update_translated_text(msg_id, f"[JOI-WAKEUP] {original_en}")
+
+        # Deliberately does NOT update proactive_fire_times — wake-up is a one-time special
+        # event per silence gap, not a regular Wind proactive, so it should not count toward
+        # fatigue or the rolling daily cap.
+        self._wind_orchestrator.state_manager.update_state(
+            conversation_id,
+            wakeup_send_at=None,
+            last_proactive_sent_at=sent_at,
+            last_outbound_at=sent_at,
+        )
+        self._ack_snooze_resume(conversation_id)
+        self._wind_orchestrator.state_manager.update_state(
+            conversation_id,
+            morning_message_sent=True,
+        )
 
     def _retry_unsent_outbox(self) -> None:
         """Each tick: drop rows silent in flight, then re-post young unsent rows (same id).
@@ -952,6 +1111,9 @@ class Scheduler:
         original_en = message_text
         message_text = self._translate_if_needed(message_text, conversation_id)
 
+        # Nothing is recorded here: the wake-up stays scheduled until mesh reports it sent
+        # (_on_wakeup_sent); while it is queued, _should_send_wakeup_for holds the next one back
+        message_id = uuid.uuid4().hex
         success = self._send_to_mesh(
             recipient_id="owner",
             recipient_transport_id=conversation_id,
@@ -960,39 +1122,15 @@ class Scheduler:
             reply_to=None,
             is_critical=False,
             kind="wakeup",
-        )
-
-        if success and self._memory:
-            msg_id = str(uuid.uuid4())
-            self._memory.store_message(
-                message_id=msg_id,
-                direction="outbound",
-                content_type="text",
-                content_text=f"[JOI-WAKEUP] {message_text}",
-                timestamp=int(time.time() * 1000),
-                conversation_id=conversation_id,
-            )
-            if message_text != original_en:
-                self._memory.update_translated_text(msg_id, f"[JOI-WAKEUP] {original_en}")
-
-        # Deliberately does NOT update proactive_fire_times — wake-up is a one-time special
-        # event per silence gap, not a regular Wind proactive, so it should not count toward
-        # fatigue or the rolling daily cap.
-        self._wind_orchestrator.state_manager.update_state(
-            conversation_id,
-            wakeup_send_at=None,
-            last_proactive_sent_at=now,
-            last_outbound_at=now,
+            meta={"base_text": message_text, "original_en": original_en},
+            message_id=message_id,
         )
         if success:
-            self._ack_snooze_resume(conversation_id)
-            self._wind_orchestrator.state_manager.update_state(
-                conversation_id,
-                morning_message_sent=True,
-            )
+            self._run_sent_actions(message_id)  # a legacy mesh answers "ok" once sent: record now
 
         logger.info("Wake-up proactive sent", extra={
             "conversation_id": conversation_id,
+            "message_id": message_id,
             "action": "wakeup_proactive_done",
             "success": success,
         })
@@ -1157,7 +1295,10 @@ class Scheduler:
                 original_en = message_text
                 message_text = self._translate_if_needed(message_text, conv_id)
 
-                # Send the message
+                # Send the message. Nothing is recorded here: the message, record_proactive_sent,
+                # the shh ack and the morning flag happen once mesh reports it sent
+                # (_on_wind_sent); while it is queued, check_impulse_all skips it as in_flight
+                outbox_id = uuid.uuid4().hex
                 success = self._send_to_mesh(
                     recipient_id=recipient_id,
                     recipient_transport_id=recipient_transport_id,
@@ -1166,47 +1307,20 @@ class Scheduler:
                     reply_to=None,
                     is_critical=False,
                     kind="wind",
+                    meta={
+                        "base_text": message_text,
+                        "original_en": original_en,
+                        "topic_id": topic.id,
+                        "impulse_score": score,
+                        "accumulated_impulse": accumulated_impulse,
+                        "threshold_offset": threshold_offset,
+                        "threshold": threshold,
+                    },
+                    message_id=outbox_id,
                 )
 
                 if success:
-                    # Generate message_id for tracking
-                    message_id = str(uuid.uuid4())
-
-                    # Store outbound message in memory first
-                    self._memory.store_message(
-                        message_id=message_id,
-                        direction="outbound",
-                        content_type="text",
-                        content_text=f"[JOI-WIND] {message_text}",
-                        timestamp=int(time.time() * 1000),
-                        conversation_id=conv_id,
-                    )
-
-                    # Store English original for LLM context
-                    if message_text != original_en:
-                        self._memory.update_translated_text(message_id, f"[JOI-WIND] {original_en}")
-
-                    # Record successful send with message_id for engagement tracking
-                    self._wind_orchestrator.record_proactive_sent(
-                        conversation_id=conv_id,
-                        topic=topic,
-                        impulse_score=score,
-                        message_text=message_text,
-                        message_id=message_id,
-                        accumulated_impulse=accumulated_impulse,
-                        threshold_offset=threshold_offset,
-                        threshold=threshold,
-                    )
-
-                    # Acknowledge any pending shh-resume notice (delivered by Task 3 injection).
-                    self._ack_snooze_resume(conv_id)
-
-                    # Mark this calendar day's first-of-day Wind as used; the read-side
-                    # auto-resets across calendar days, end-of-day reset clears within day.
-                    self._wind_orchestrator.state_manager.update_state(
-                        conv_id,
-                        morning_message_sent=True,
-                    )
+                    self._run_sent_actions(outbox_id)  # a legacy mesh answers "ok" once sent: record now
                 else:
                     logger.error("Wind: failed to send", extra={"conversation_id": conv_id})
 
