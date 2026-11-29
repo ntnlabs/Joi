@@ -4,15 +4,21 @@ import logging
 import os
 import queue
 import random
+import sqlite3
 import time
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
+from memory.store import sqlite3 as _store_sqlite  # sqlcipher3 when installed
 from reminders import parse_recurrence_interval
 
 logger = logging.getLogger("joi.api.scheduler")
+
+# DB errors from either driver: the store uses sqlcipher3 when installed, whose classes are
+# not subclasses of the stdlib ones. Recording a sent message fails hard on these (exit 78).
+_DB_ERRORS = (sqlite3.DatabaseError, _store_sqlite.DatabaseError)
 
 # Tick intervals (assuming 60s base interval)
 _TICKS_CONFIG_SYNC = 10      # Config sync every ~10 minutes
@@ -246,9 +252,8 @@ class Scheduler:
         # Wind/wake-up rows mesh reported sent before a restart, not recorded yet (the
         # queue filled by on_outbox_state lives in memory): the first tick records them
         if self._memory:
-            for row in self._memory.get_outbox_in_states(["sent", "delivered", "read"]):
-                if row["kind"] in ("wind", "wakeup") and row.get("sent_handled_at") is None:
-                    self._sent_outbox_ids.put(row["message_id"])
+            for row in self._memory.get_unrecorded_sent():
+                self._sent_outbox_ids.put(row["message_id"])
 
         logger.info("Scheduler active", extra={"first_tick_in_seconds": self._interval})
 
@@ -322,6 +327,8 @@ class Scheduler:
                     self._run_daily_tasks_for(conv_id, now_utc, conv_tz)
                 if self._should_run_wakeup_for(conv_id, now_utc):
                     self._run_wakeup_for(conv_id, now_utc, conv_tz)
+                # A message that reached sent since the drain: record it before the gate
+                self.record_sent_for_conversation(conv_id)
                 if self._should_send_wakeup_for(conv_id, now_utc, conv_tz):
                     self._send_wakeup_proactive(conv_id, now_utc, conv_tz)
         # Global tasks: fire once per calendar day regardless of conversation activity
@@ -887,7 +894,16 @@ class Scheduler:
             return 0
         recorded = 0
         with self._sent_actions_lock:
-            for row in self._memory.get_unrecorded_sent(conversation_id):
+            try:
+                rows = self._memory.get_unrecorded_sent(conversation_id)
+            except _DB_ERRORS as e:
+                logger.critical("DB error looking up sent messages - SHUTTING DOWN", extra={
+                    "error_type": type(e).__name__, "action": "outbox_sent_lookup_db_fail",
+                })
+                time.sleep(1)
+                os._exit(78)
+                return 0
+            for row in rows:
                 if self._run_sent_actions(row["message_id"]):
                     recorded += 1
         if recorded:
@@ -902,25 +918,36 @@ class Scheduler:
         Runs on the scheduler thread (drain, legacy "ok" at the send) and on the inbound path
         (record_sent_for_conversation), under _sent_actions_lock. The first arrival at sent,
         delivered or read wins (a receipt can overtake the sent push; a late sent after dropped
-        counts too). An error is logged and not retried: the claim is already taken. Logs ids
-        only. True when this call recorded the message.
+        counts too). A DB error stops Joi (exit 78: a half-written record with the claim taken
+        must not go unnoticed); any other error is logged and not retried, the claim is already
+        taken. Logs ids only. True when this call recorded the message.
         """
         if not self._memory:
             return False
         with self._sent_actions_lock:
-            row = self._memory.get_outbox(message_id)
-            if row is None or row["kind"] not in ("wind", "wakeup"):
-                return False
-            if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
-                return False
+            kind = None
             try:
-                if row["kind"] == "wind":
+                row = self._memory.get_outbox(message_id)
+                if row is None or row["kind"] not in ("wind", "wakeup"):
+                    return False
+                kind = row["kind"]
+                if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
+                    return False
+                if kind == "wind":
                     self._on_wind_sent(row)
                 else:
                     self._on_wakeup_sent(row)
+            except _DB_ERRORS as e:
+                logger.critical("DB error recording a sent message - SHUTTING DOWN", extra={
+                    "message_id": message_id, "kind": kind, "error_type": type(e).__name__,
+                    "action": "outbox_sent_actions_db_fail",
+                })
+                time.sleep(1)
+                os._exit(78)
+                return False
             except Exception as e:
                 logger.error("Outbox: sent actions failed, not retried", extra={
-                    "message_id": message_id, "kind": row["kind"], "error_type": type(e).__name__,
+                    "message_id": message_id, "kind": kind, "error_type": type(e).__name__,
                     "action": "outbox_sent_actions_failed",
                 })
                 return False
@@ -1260,6 +1287,11 @@ class Scheduler:
         try:
             # Update config from policy manager (in case it changed)
             self._wind_orchestrator.update_config(self._get_wind_config())
+
+            # Messages that reached sent since the drain: record them before Wind decides, so
+            # the in-flight gate, cooldown and topic state are current
+            for conv_id in (self._wind_orchestrator.config.allowlist or []):
+                self.record_sent_for_conversation(conv_id)
 
             # Run Wind tick - returns list of (conv_id, should_send, skip_reason, topic, score,
             #                                    accumulated_impulse, threshold_offset, threshold)

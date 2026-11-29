@@ -584,6 +584,10 @@ CREATE TABLE IF NOT EXISTS outbox (
     sent_handled_at INTEGER               -- epoch ms; Wind/wake-up "sent" actions ran (once)
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state);
+-- Wind/wake-up rows whose "sent" actions have not run: the in-flight gate and the
+-- before-the-reply lookup run per conversation on every tick / inbound message
+CREATE INDEX IF NOT EXISTS idx_outbox_unrecorded ON outbox(conversation_id)
+    WHERE sent_handled_at IS NULL AND kind IN ('wind', 'wakeup');
 
 -- sqlite-vec virtual tables: dense vector index per surface, keyed by main-table rowid.
 -- Created here for fresh installs; migration code creates them for existing DBs.
@@ -2572,12 +2576,19 @@ class MemoryStore:
         return [self._outbox_row(r) for r in rows]
 
     def has_wind_in_flight(self, conversation_id: str) -> bool:
-        """True if a wind/wakeup message of this conversation is queued/stalled and fresh (20 min)."""
+        """True if a wind/wakeup message of this conversation is fresh (20 min) and either still
+        queued/stalled or sent but not recorded yet (its "sent" actions have not run).
+
+        queued/stalled rows always have sent_handled_at NULL (it is only set once sent), so one
+        sent_handled_at IS NULL term covers both and lets the query use idx_outbox_unrecorded.
+        """
         cutoff = int(time.time() * 1000) - 20 * 60 * 1000
         row = self._connect().execute(
             """
-            SELECT 1 FROM outbox WHERE conversation_id = ? AND kind IN ('wind', 'wakeup')
-              AND state IN ('queued', 'stalled') AND updated_at >= ? LIMIT 1
+            SELECT 1 FROM outbox
+            WHERE conversation_id = ? AND sent_handled_at IS NULL AND kind IN ('wind', 'wakeup')
+              AND state IN ('queued', 'stalled', 'sent', 'delivered', 'read') AND updated_at >= ?
+            LIMIT 1
             """,
             (conversation_id, cutoff),
         ).fetchone()
@@ -2599,15 +2610,19 @@ class MemoryStore:
         conn.commit()
         return cur.rowcount == 1
 
-    def get_unrecorded_sent(self, conversation_id: str) -> List[Dict[str, Any]]:
-        """Wind/wake-up rows of a conversation that reached sent/delivered/read but are not recorded yet."""
+    def get_unrecorded_sent(self, conversation_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Wind/wake-up rows that reached sent/delivered/read but are not recorded yet.
+
+        One conversation's rows, or every conversation's when conversation_id is None (restart).
+        Uses idx_outbox_unrecorded (same WHERE terms).
+        """
+        where = "sent_handled_at IS NULL AND kind IN ('wind', 'wakeup') AND state IN ('sent', 'delivered', 'read')"
+        params: list = []
+        if conversation_id is not None:
+            where = "conversation_id = ? AND " + where
+            params.append(conversation_id)
         rows = self._connect().execute(
-            """
-            SELECT * FROM outbox WHERE conversation_id = ? AND kind IN ('wind', 'wakeup')
-              AND state IN ('sent', 'delivered', 'read') AND sent_handled_at IS NULL
-            ORDER BY created_at
-            """,
-            (conversation_id,),
+            f"SELECT * FROM outbox WHERE {where} ORDER BY created_at", params
         ).fetchall()
         return [self._outbox_row(r) for r in rows]
 

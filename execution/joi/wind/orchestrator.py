@@ -315,8 +315,8 @@ class WindOrchestrator:
         # Only check conversations in allowlist
         for conversation_id in self.config.allowlist:
             try:
-                # The last Wind/wake-up message is still on its way (queued/stalled at mesh):
-                # nothing is recorded until it is sent, so wait instead of firing again
+                # The last Wind/wake-up message is still on its way (queued/stalled at mesh) or
+                # sent but not recorded yet: wait instead of firing again
                 if self.memory is not None and self.memory.has_wind_in_flight(conversation_id):
                     threshold = self.config.impulse_threshold
                     self.decision_logger.log_decision(
