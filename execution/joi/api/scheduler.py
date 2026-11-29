@@ -52,6 +52,11 @@ def _tamper_alert_deadline() -> float:
 _TAMPER_ALERT_DEADLINE = _tamper_alert_deadline()
 
 
+def _tamper_message_id(alert_id: int) -> str:
+    """Fixed outbox id of a tamper alert, so a restart can tell it already went to the outbox."""
+    return f"tamper-{alert_id}"
+
+
 class Scheduler:
     """
     Background scheduler for periodic tasks (wind/impulse, reminders, etc.)
@@ -403,6 +408,7 @@ class Scheduler:
             reply_to=None,
             is_critical=True,
             kind="tamper",
+            message_id=_tamper_message_id(alert_id),
         )
         if not success:
             logger.warning("Tamper alert not sent; will go out after a restart", extra={"action": "alert_retry"})
@@ -813,6 +819,19 @@ class Scheduler:
         if not self._memory or not self._generate_alert_message:
             return
         alerts = self._memory.get_pending_alerts()
+        # A tamper alert whose outbox row exists was already handed to the outbox before the
+        # stop (the 2 s deadline cut the thread off before it could mark the alert): the outbox
+        # owns that copy, so sending a new one would be a duplicate. A failed row is final.
+        for alert in list(alerts):
+            if alert["kind"] != "tamper":
+                continue
+            row = self._memory.get_outbox(_tamper_message_id(alert["id"]))
+            if row is not None and row["state"] != "failed":
+                self._memory.mark_alerts_delivered([alert["id"]])
+                alerts.remove(alert)
+                logger.info("Tamper alert already in the outbox, not sent again", extra={
+                    "alert_id": alert["id"], "state": row["state"], "action": "alert_in_outbox",
+                })
         if not alerts:
             return
         owner_id = self._policy_manager.get_owner_id() if self._policy_manager else None
