@@ -145,19 +145,30 @@ class JsonRpcStdioClient:
         """Get the subprocess PID."""
         return self._proc.pid if self._proc else None
 
-    def health_check(self, method: str = "listAccounts", timeout: float = 5.0) -> bool:
+    def health_check(
+        self, method: str = "listAccounts", timeout: float = 5.0, expected_account: Optional[str] = None
+    ) -> str:
         """
-        Perform a health check by calling a simple method.
+        Perform a health check with one call of a simple method.
 
-        Returns True if the process responds, False otherwise.
+        Returns "ok"; "unresponsive" when the process is dead, answers with an error or
+        does not answer in time; or "unlinked" when it answered, but `expected_account`
+        is not among the result's numbers (Signal unlinked this device). Only a list of
+        accounts without the number counts as unlinked: any other answer proves nothing.
         """
         if not self.is_alive():
-            return False
+            return "unresponsive"
         try:
             result = self.call(method, {}, timeout=timeout)
-            return "error" not in result
         except Exception:
-            return False
+            return "unresponsive"
+        if "error" in result:
+            return "unresponsive"
+        accounts = result.get("result")
+        if expected_account is not None and isinstance(accounts, list):
+            if not any(isinstance(a, dict) and a.get("number") == expected_account for a in accounts):
+                return "unlinked"
+        return "ok"
 
     def close(self, timeout: float = 3.0) -> None:
         """SIGTERM the process, wait up to `timeout` seconds for it to exit, then SIGKILL it."""

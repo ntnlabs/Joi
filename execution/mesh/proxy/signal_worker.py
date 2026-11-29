@@ -542,6 +542,11 @@ SIGNAL_CLI_STOP_SECONDS = 15  # then this long for signal-cli to exit on SIGTERM
 EXIT_CHECK_SECONDS = 1.0  # the receive loop checks _exit_now at least this often
 _exit_now = threading.Event()  # set by the shutdown thread when done: the receive loop ends
 _shutdown_started = threading.Lock()  # taken once (never released): one shutdown per process
+# Signal unlinked this device: same exit code as Joi's tamper stop; the unit's
+# RestartPreventExitStatus=78 keeps mesh stopped until someone re-links and starts it
+UNLINKED_EXIT_CODE = 78
+_shutdown_reason = "stop"  # sent with the shutting_down push: "stop" (SIGTERM/SIGINT) or "signal_unlinked"
+_exit_code = 0  # main() exits with this once the shutdown is done (UNLINKED_EXIT_CODE after an unlink)
 _outbound_accept_lock = threading.Lock()  # the outbound route queues under it; the flush waits for it
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
 MAX_RECEIPT_TIMESTAMPS = 100  # timestamps handled per receipt; the rest are ignored
@@ -604,15 +609,39 @@ def _push_up_if_pending() -> None:
         _status_notifier.push(LIFECYCLE_PATH, {"event": "up", "epoch": epoch, "unsent": []}, None)
 
 
-def _begin_shutdown(signum, frame) -> None:
-    """SIGTERM/SIGINT handler (main thread): refuse new outbound, start the shutdown thread once.
+def _start_shutdown(reason: str, exit_code: int, signum: Optional[int] = None) -> bool:
+    """Start this process's one graceful shutdown: refuse new outbound, start the shutdown thread.
 
-    Kept minimal on purpose (no logging: it may interrupt a log write); later signals do nothing.
+    Returns False (and changes nothing) when a shutdown is already under way. No logging here:
+    the signal handler calls it, and a log write it interrupts must not be re-entered.
     """
+    global _shutdown_reason, _exit_code
     if not _shutdown_started.acquire(blocking=False):
-        return
+        return False
+    _shutdown_reason, _exit_code = reason, exit_code
     _shutting_down.set()
     threading.Thread(target=_graceful_shutdown, args=(signum,), name="mesh-shutdown", daemon=True).start()
+    return True
+
+
+def _begin_shutdown(signum, frame) -> None:
+    """SIGTERM/SIGINT handler (main thread): start the shutdown once; later signals do nothing."""
+    _start_shutdown("stop", 0, signum)
+
+
+def _stop_for_unlink(source: str) -> None:
+    """Signal unlinked this device (source: startup, send or watchdog): stop mesh for good.
+
+    Logs the one CRITICAL line, then the graceful shutdown with reason "signal_unlinked" and exit
+    code 78. Never blocks (it only starts the shutdown thread), so any thread may call it. Does
+    nothing when a shutdown is already under way, from an earlier detection or a SIGTERM: the
+    process exits anyway, and the next start checks the account again.
+    """
+    if not _start_shutdown("signal_unlinked", UNLINKED_EXIT_CODE):
+        return
+    logger.critical("Signal device unlinked; re-link required (sysprep/mesh/stage2.md section 7)", extra={
+        "source": source, "action": "signal_unlinked",
+    })
 
 
 def _graceful_shutdown(signum: Optional[int] = None) -> None:
@@ -620,17 +649,23 @@ def _graceful_shutdown(signum: Optional[int] = None) -> None:
 
     Inbound keeps flowing meanwhile: the receive loop runs until _exit_now, then main() closes
     signal-cli gracefully. _exit_now is set even if a step fails, so mesh never hangs here.
+    After an unlink no send can succeed and none is started (see _send_queued_item), so the
+    queue is reported unsent at once instead of waiting out the flush.
     """
     try:
+        flush_seconds = 0 if _shutdown_reason == "signal_unlinked" else SHUTDOWN_FLUSH_SECONDS
         logger.warning("Shutdown requested: refusing new outbound, flushing the queue", extra={
             "signal": signum,
+            "reason": _shutdown_reason,
             "pending": len(_outbound_queue.pending_ids()),
-            "timeout_seconds": SHUTDOWN_FLUSH_SECONDS,
+            "timeout_seconds": flush_seconds,
             "action": "shutdown_begin",
         })
         with _outbound_accept_lock:
             pass  # a request that passed the shutting_down check before the signal finishes queueing first
-        unsent = _outbound_queue.drain(SHUTDOWN_FLUSH_SECONDS)  # a send inside the RPC call is waited for
+        # A send inside the RPC call is waited for (after an unlink none can be: its detector holds
+        # _rpc_lock or is the sender itself, and no send starts afterwards)
+        unsent = _outbound_queue.drain(flush_seconds)
         _outbound_queue.stop()
         notifier = _status_notifier
         if notifier is None:
@@ -644,7 +679,7 @@ def _graceful_shutdown(signum: Optional[int] = None) -> None:
         left = notifier.flush(SHUTDOWN_NOTIFY_SECONDS / 2)
         remaining = deadline - time.monotonic()
         told = remaining > 0 and notifier.send_now(LIFECYCLE_PATH, {
-            "event": "shutting_down", "epoch": _outbound_epoch, "unsent": unsent,
+            "event": "shutting_down", "epoch": _outbound_epoch, "unsent": unsent, "reason": _shutdown_reason,
         }, timeout=remaining)
         logger.warning("Shutdown: queue flushed, Joi notified", extra={
             "unsent": len(unsent),
@@ -738,7 +773,7 @@ def _watchdog_loop():
     Watchdog thread that monitors signal-cli health and Joi contact staleness.
 
     Periodically checks if signal-cli is alive and responding.
-    Triggers restart if unhealthy.
+    Triggers restart if unhealthy; stops mesh (no restart) if Signal unlinked the device.
     Also clears the HMAC key after MESH_CONFIG_STALENESS_CHECKS consecutive cycles
     with no contact from Joi (mesh returns to bootstrap-waiting state).
     """
@@ -787,9 +822,13 @@ def _watchdog_loop():
                     _restart_signal_cli()
                     continue
 
-                # Do active health check
+                # Do active health check (one listAccounts: it must still list our number)
                 _rpc_last_health_check = time.time()
-                if not _rpc.health_check(timeout=WATCHDOG_TIMEOUT_SECONDS):
+                health = _rpc.health_check(timeout=WATCHDOG_TIMEOUT_SECONDS, expected_account=_account)
+                if health == "unlinked":
+                    _stop_for_unlink("watchdog")  # a restart cannot re-link the device: stop instead
+                    return
+                if health != "ok":
                     logger.error("Watchdog: signal-cli not responding to health check")
                     _rpc_healthy = False
                     if _shutting_down.is_set():  # shutdown began during this cycle
@@ -1111,6 +1150,49 @@ def _classify_send_exception(exc: Exception) -> Tuple[str, str]:
     return ("unknown", "unexpected")
 
 
+def _account_present(result: Dict[str, Any], account: str) -> bool:
+    """Parse a listAccounts answer: False only when it lists accounts and `account` is not among them.
+
+    An answer that is not a list of accounts proves nothing and counts as present.
+    """
+    accounts = result.get("result")
+    if not isinstance(accounts, list):
+        return True
+    return any(isinstance(a, dict) and a.get("number") == account for a in accounts)
+
+
+def _account_missing_error(error: Any) -> bool:
+    """signal-cli's error once Signal has unlinked this device: "Specified account does not exist"."""
+    message = error.get("message") if isinstance(error, dict) else None
+    return isinstance(message, str) and "account does not exist" in message.lower()
+
+
+def _confirm_unlink(message_id: str) -> None:
+    """A send said the account does not exist: one listAccounts decides whether Signal unlinked us.
+
+    Called by the outbound worker after the send released _rpc_lock; the check takes the lock like
+    any RPC. It never waits for the shutdown it may start, so the drain cannot deadlock with it.
+    """
+    try:
+        with _rpc_lock:
+            if _rpc is None or _shutting_down.is_set():
+                return  # no new RPC while stopping; the next start checks the account again
+            result = _rpc.call("listAccounts", {}, timeout=WATCHDOG_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - its text can carry signal-cli stderr: not logged
+        reason = f"check_failed_{type(exc).__name__}"
+    else:
+        if "error" in result:
+            reason = "check_error"
+        elif _account_present(result, _account):
+            reason = "still_listed"
+        else:
+            _stop_for_unlink("send")
+            return
+    logger.warning("Send said the account does not exist, not confirmed: mesh keeps running", extra={
+        "message_id": message_id, "reason": reason, "action": "account_missing_unconfirmed",
+    })
+
+
 def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
     """Send one queued outbound message via signal-cli (called only by the outbound worker).
 
@@ -1121,6 +1203,8 @@ def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
 
     # Send via signal-cli
     with _rpc_lock:
+        if _shutdown_reason == "signal_unlinked":  # no send can work any more: it stays unsent
+            return ("transient", None, "signal_unlinked")
         if _config_state.is_kill_switch_active():
             logger.warning("Kill switch active - not sending queued message", extra={
                 "message_id": message_id, "action": "message_blocked", "reason": "kill_switch",
@@ -1142,6 +1226,13 @@ def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
     if "error" in result:
         error = result["error"]
         code = error.get("code") if isinstance(error, dict) else None
+        if code == -32602 and _account_missing_error(error):
+            # Signal may have unlinked this device: the message stays queued (never failed)
+            logger.warning("Signal send: account does not exist, checking the account", extra={
+                "code": code, "message_id": message_id, "action": "send_account_missing",
+            })
+            _confirm_unlink(message_id)  # _rpc_lock was released above
+            return ("transient", None, "account_missing")
         state = "failed" if code in _SEND_FAILED_RPC_CODES else "transient"
         logger.warning("Signal send error", extra={
             "code": code, "state": state, "message_id": message_id, "action": "send_failed",
@@ -1801,23 +1892,23 @@ def main() -> None:
     try:
         # Startup health check - verify signal-cli is responding
         logger.info("Testing signal-cli connection...")
+        # signal-cli's error and exception texts are never logged: they can carry phone numbers
         try:
             result = _rpc.call("listAccounts", {}, timeout=10.0)
             if "error" in result:
-                raise SystemExit(f"signal-cli health check failed: {result['error']}")
-            accounts = result.get("result", [])
-            logger.info("signal-cli OK", extra={"accounts_registered": len(accounts), "action": "health_check"})
-            # Verify our account is registered
-            account_numbers = [a.get("number") for a in accounts if isinstance(a, dict)]
-            if _account not in account_numbers:
-                logger.warning("Bot account not found in registered accounts", extra={
-                    "bot_account": _account,
-                    "registered_accounts": account_numbers
-                })
+                err = result["error"]
+                code = err.get("code") if isinstance(err, dict) else None
+                raise SystemExit(f"signal-cli health check failed: code {code}")
+            accounts = result.get("result")
+            logger.info("signal-cli OK", extra={
+                "accounts_registered": len(accounts) if isinstance(accounts, list) else 0, "action": "health_check"})
+            if not _account_present(result, _account):  # Signal unlinked this device
+                _stop_for_unlink("startup")
+                raise SystemExit(UNLINKED_EXIT_CODE)
         except Exception as e:
             if "SystemExit" in type(e).__name__:
                 raise
-            raise SystemExit(f"signal-cli not responding: {e}")
+            raise SystemExit(f"signal-cli not responding: {type(e).__name__}")
 
         # Test Signal server connectivity
         logger.info("Testing Signal server connection...")
@@ -1825,15 +1916,20 @@ def main() -> None:
             result = _rpc.call("sendSyncRequest", {"account": _account}, timeout=30.0)
             if "error" in result:
                 err = result["error"]
+                if _account_missing_error(err):  # Signal unlinked this device
+                    _stop_for_unlink("startup")
+                    raise SystemExit(UNLINKED_EXIT_CODE)
                 # Some errors are warnings, not fatal
                 if "not a primary device" in str(err).lower():
                     logger.info("Signal server OK (linked device)", extra={"action": "server_check"})
                 else:
-                    logger.warning("Signal server test returned error", extra={"error": str(err)})
+                    logger.warning("Signal server test returned error", extra={
+                        "code": err.get("code") if isinstance(err, dict) else None, "action": "server_check"})
             else:
                 logger.info("Signal server OK (sync request successful)", extra={"action": "server_check"})
         except Exception as e:
-            logger.warning("Signal server test failed (continuing anyway)", extra={"error": str(e)})
+            logger.warning("Signal server test failed (continuing anyway)", extra={
+                "error_type": type(e).__name__, "action": "server_check"})
 
         log_level = os.getenv("LOG_LEVEL", "INFO")
         logger.info("Signal worker started", extra={"log_level": log_level, "action": "startup"})
@@ -2035,6 +2131,8 @@ def main() -> None:
         logger.info("Stopping signal-cli", extra={"timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
         _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
         logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
+    if _exit_code:  # UNLINKED_EXIT_CODE after an unlink: systemd does not restart mesh
+        raise SystemExit(_exit_code)
 
 
 if __name__ == "__main__":
