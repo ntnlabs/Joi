@@ -2626,6 +2626,13 @@ class MemoryStore:
         ).fetchall()
         return [self._outbox_row(r) for r in rows]
 
+    def get_alert_outbox(self) -> List[Dict[str, Any]]:
+        """Every alert/tamper outbox row (retention keeps it small), oldest first."""
+        rows = self._connect().execute(
+            "SELECT * FROM outbox WHERE kind IN ('alert', 'tamper') ORDER BY created_at, rowid"
+        ).fetchall()
+        return [self._outbox_row(r) for r in rows]
+
     def drop_stale_in_flight(self, before_ms: int) -> int:
         """queued/stalled rows not updated since before_ms become dropped. Returns the count."""
         conn = self._connect()

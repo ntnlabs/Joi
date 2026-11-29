@@ -259,6 +259,10 @@ class Scheduler:
         if self._memory:
             for row in self._memory.get_unrecorded_sent():
                 self._sent_outbox_ids.put(row["message_id"])
+            # same for alerts: delivered only once sent, so a sent-but-unclaimed row counts
+            for row in self._memory.get_alert_outbox():
+                if row["state"] in ("sent", "delivered", "read") and row.get("sent_handled_at") is None:
+                    self._sent_outbox_ids.put(row["message_id"])
 
         logger.info("Scheduler active", extra={"first_tick_in_seconds": self._interval})
 
@@ -400,6 +404,7 @@ class Scheduler:
             f"My spider senses are tingling. Some of my files just changed ({', '.join(names)}), "
             "so I'm shutting myself down to be safe. I stay off until someone restarts me."
         )
+        tamper_id = _tamper_message_id(alert_id)
         success = self._send_to_mesh(
             recipient_id="owner",
             recipient_transport_id=owner_id,
@@ -408,21 +413,14 @@ class Scheduler:
             reply_to=None,
             is_critical=True,
             kind="tamper",
-            message_id=_tamper_message_id(alert_id),
+            meta={"alert_ids": [alert_id]},
+            message_id=tamper_id,
         )
         if not success:
             logger.warning("Tamper alert not sent; will go out after a restart", extra={"action": "alert_retry"})
             return
-        self._memory.mark_alerts_delivered([alert_id])
-        self._memory.store_message(
-            message_id=str(uuid.uuid4()),
-            direction="outbound",
-            content_type="text",
-            content_text=f"[JOI-ALERT] {text}",
-            timestamp=int(time.time() * 1000),
-            conversation_id=owner_id,
-        )
-        logger.info("Alert delivered", extra={"kinds": ["tamper"], "count": 1, "action": "alert_delivered"})
+        # Counts as delivered only once sent (a legacy mesh answers "ok" once sent: now)
+        self._run_sent_actions(tamper_id)
 
     def _cleanup_nonces(self):
         """Cleanup expired nonces from the replay protection store."""
@@ -818,20 +816,7 @@ class Scheduler:
         """
         if not self._memory or not self._generate_alert_message:
             return
-        alerts = self._memory.get_pending_alerts()
-        # A tamper alert whose outbox row exists was already handed to the outbox before the
-        # stop (the 2 s deadline cut the thread off before it could mark the alert): the outbox
-        # owns that copy, so sending a new one would be a duplicate. A failed row is final.
-        for alert in list(alerts):
-            if alert["kind"] != "tamper":
-                continue
-            row = self._memory.get_outbox(_tamper_message_id(alert["id"]))
-            if row is not None and row["state"] != "failed":
-                self._memory.mark_alerts_delivered([alert["id"]])
-                alerts.remove(alert)
-                logger.info("Tamper alert already in the outbox, not sent again", extra={
-                    "alert_id": alert["id"], "state": row["state"], "action": "alert_in_outbox",
-                })
+        alerts = self._filter_alerts_in_flight(self._memory.get_pending_alerts())
         if not alerts:
             return
         owner_id = self._policy_manager.get_owner_id() if self._policy_manager else None
@@ -853,6 +838,7 @@ class Scheduler:
             conversation = self._InboundConversation(type=conv_type, id=conversation_id)
             original_en = text
             text = self._translate_if_needed(text, conversation_id)
+            send_id = str(uuid.uuid4())
             success = self._send_to_mesh(
                 recipient_id="owner" if conversation_id == owner_id else conversation_id,
                 recipient_transport_id=conversation_id,
@@ -861,25 +847,51 @@ class Scheduler:
                 reply_to=None,
                 is_critical=True,
                 kind="alert",
+                meta={"alert_ids": ids, "original_en": original_en},
+                message_id=send_id,
             )
             kinds = sorted({a["kind"] for a in batch})
             if not success:
                 logger.warning("Alert send failed, will retry", extra={"kinds": kinds, "action": "alert_retry"})
                 continue
+            # Delivered only once sent: a queued/unsent copy stays in flight (the outbox owns
+            # the retry) and its sent push runs the same action. A legacy mesh is sent now.
+            self._run_sent_actions(send_id)
 
-            self._memory.mark_alerts_delivered(ids)
-            msg_id = str(uuid.uuid4())
-            self._memory.store_message(
-                message_id=msg_id,
-                direction="outbound",
-                content_type="text",
-                content_text=f"[JOI-ALERT] {text}",
-                timestamp=int(time.time() * 1000),
-                conversation_id=conversation_id,
-            )
-            if text != original_en:
-                self._memory.update_translated_text(msg_id, f"[JOI-ALERT] {original_en}")
-            logger.info("Alert delivered", extra={"kinds": kinds, "count": len(batch), "action": "alert_delivered"})
+    def _filter_alerts_in_flight(self, alerts: list) -> list:
+        """The pending alerts that need a (new) copy; the rest already have one on its way.
+
+        Looks at the outbox rows that carry each alert id (meta.alert_ids). A row unsent/queued/
+        stalled, or sent but not yet claimed, is in flight: skip. A claimed sent row has run its
+        action, so the alert is not pending any more. A dropped row (no mesh "up" resent it) is
+        moved to failed first, and only if that move applied does the alert get a fresh copy:
+        if the "up" pass claimed it first the move is refused and its resend decides. A failed
+        row means send again. Resent rows are ignored: their replacement carries the same ids.
+        """
+        if not alerts:
+            return alerts
+        by_alert: dict = {}
+        for row in self._memory.get_alert_outbox():
+            for aid in (row["meta"] or {}).get("alert_ids") or []:
+                by_alert.setdefault(aid, []).append(row)
+        need = []
+        for alert in alerts:
+            rows = by_alert.get(alert["id"], [])
+            if any(r["state"] in ("unsent", "queued", "stalled")
+                   or (r["state"] in ("sent", "delivered", "read") and r.get("sent_handled_at") is None)
+                   for r in rows):
+                continue
+            skip = False
+            for r in rows:
+                if r["state"] == "dropped":
+                    after = self._memory.set_outbox_state(r["message_id"], "failed")
+                    if after is None or after["state"] != "failed":
+                        skip = True  # the "up" pass claimed it: its resend decides
+                        break
+            if skip:
+                continue
+            need.append(alert)
+        return need
 
     def on_outbox_state(self, row: dict, state: str) -> None:
         """Called by the status endpoint (FastAPI threadpool) for every push while a row is sent/delivered/read.
@@ -889,7 +901,7 @@ class Scheduler:
         first (record_sent_for_conversation). Duplicates are normal (receipts, mesh retries);
         the claim runs them once.
         """
-        if row.get("kind") in ("wind", "wakeup") and row.get("state") in ("sent", "delivered", "read"):
+        if row.get("kind") in ("wind", "wakeup", "alert", "tamper") and row.get("state") in ("sent", "delivered", "read"):
             self._sent_outbox_ids.put(row["message_id"])
 
     def _handle_sent_outbox(self) -> None:
@@ -947,13 +959,15 @@ class Scheduler:
             kind = None
             try:
                 row = self._memory.get_outbox(message_id)
-                if row is None or row["kind"] not in ("wind", "wakeup"):
+                if row is None or row["kind"] not in ("wind", "wakeup", "alert", "tamper"):
                     return False
                 kind = row["kind"]
                 if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
                     return False
                 if kind == "wind":
                     self._on_wind_sent(row)
+                elif kind in ("alert", "tamper"):
+                    self._on_alert_sent(row)
                 else:
                     self._on_wakeup_sent(row)
             except _DB_ERRORS as e:
@@ -980,6 +994,26 @@ class Scheduler:
         """When the message went out: Signal's timestamp from mesh's sent push, else the queue time."""
         ts = row.get("signal_timestamp")
         return ts if isinstance(ts, int) and ts > 0 else row["created_at"]
+
+    def _on_alert_sent(self, row: dict) -> None:
+        """An alert/tamper message reached sent: now it counts as delivered and goes into the history."""
+        meta = row["meta"] or {}
+        self._memory.mark_alerts_delivered(list(meta.get("alert_ids") or []))
+        msg_id = str(uuid.uuid4())
+        self._memory.store_message(
+            message_id=msg_id,
+            direction="outbound",
+            content_type="text",
+            content_text=f"[JOI-ALERT] {row['text']}",
+            timestamp=self._sent_at_ms(row),
+            conversation_id=row["conversation_id"],
+        )
+        original_en = meta.get("original_en")
+        if original_en and original_en != row["text"]:
+            self._memory.update_translated_text(msg_id, f"[JOI-ALERT] {original_en}")
+        logger.info("Alert delivered", extra={
+            "kind": row["kind"], "count": len(meta.get("alert_ids") or []), "action": "alert_delivered",
+        })
 
     def _on_wind_sent(self, row: dict) -> None:
         """A Wind message reached sent: what _check_wind_impulse did right after a successful send."""
