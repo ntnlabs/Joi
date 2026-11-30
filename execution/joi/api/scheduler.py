@@ -1362,29 +1362,15 @@ class Scheduler:
             for conv_id in (self._wind_orchestrator.config.allowlist or []):
                 self.record_sent_for_conversation(conv_id)
 
-            # Mesh offline: nothing would reach anyone, so Wind neither decides nor generates
-            if self._mesh_offline():
-                config = self._wind_orchestrator.config
-                if config.enabled:
-                    for conv_id in (config.allowlist or []):
-                        self._wind_orchestrator.decision_logger.log_decision(
-                            conversation_id=conv_id,
-                            eligible=False,
-                            decision="skip",
-                            impulse_score=0.0,
-                            threshold=config.impulse_threshold,
-                            skip_reason="mesh_offline",
-                        )
-                    logger.debug("Wind skipped: mesh offline", extra={"action": "wind_mesh_offline"})
-                return
-
             # Run Wind tick - returns list of (conv_id, should_send, skip_reason, topic, score,
             #                                    accumulated_impulse, threshold_offset, threshold)
             # Note: tick() evaluates gates at tick time. The scheduler then does slow LLM generation
             # before sending. This means user activity that arrives during generation is not re-checked
             # here — this is intentional (natural timing feel). The silence gate in impulse.py is the
             # authoritative guard; the occasional overlap adds serendipity to Wind's timing.
-            results = self._wind_orchestrator.tick()
+            # While mesh is offline, Wind's internal work runs but every conversation is skipped
+            # (mesh_offline) before its impulse check: nothing is generated or sent
+            results = self._wind_orchestrator.tick(mesh_online=not self._mesh_offline())
 
             # Process any conversations that should receive proactive messages
             for conv_id, should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold in results:

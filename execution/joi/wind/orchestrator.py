@@ -293,11 +293,13 @@ class WindOrchestrator:
     def check_impulse_all(
         self,
         now: Optional[datetime] = None,
+        mesh_online: bool = True,
     ) -> List[Tuple[str, bool, Optional[str], Optional[PendingTopic], float, float, float, float]]:
         """
         Check impulse for all eligible conversations.
 
-        Only processes conversations in the allowlist.
+        Only processes conversations in the allowlist. While mesh is offline every one is
+        skipped (mesh_offline): no impulse check, so nothing is generated or sent.
 
         Returns:
             List of (conversation_id, should_send, skip_reason, topic, impulse_score,
@@ -315,6 +317,19 @@ class WindOrchestrator:
         # Only check conversations in allowlist
         for conversation_id in self.config.allowlist:
             try:
+                # Mesh offline: nothing would reach anyone, so no impulse check and no send
+                if not mesh_online:
+                    threshold = self.config.impulse_threshold
+                    self.decision_logger.log_decision(
+                        conversation_id=conversation_id,
+                        eligible=False,
+                        decision="skip",
+                        impulse_score=0.0,
+                        threshold=threshold,
+                        skip_reason="mesh_offline",
+                    )
+                    results.append((conversation_id, False, "mesh_offline", None, 0.0, 0.0, 0.0, threshold))
+                    continue
                 # The last Wind/wake-up message is still on its way (queued/stalled at mesh) or
                 # sent but not recorded yet: wait instead of firing again
                 if self.memory is not None and self.memory.has_wind_in_flight(conversation_id):
@@ -355,11 +370,13 @@ class WindOrchestrator:
     def tick(
         self,
         now: Optional[datetime] = None,
+        mesh_online: bool = True,
     ) -> List[Tuple[str, bool, Optional[str], Optional[PendingTopic], float, float, float, float]]:
         """
         Scheduler tick entry point.
 
-        Called by the scheduler every interval (default 60s).
+        Called by the scheduler every interval (default 60s). While mesh is offline the
+        internal work (topic mining, expiry) still runs; only the impulse checks are skipped.
 
         Returns:
             List of (conversation_id, should_send, skip_reason, topic, impulse_score,
@@ -384,7 +401,7 @@ class WindOrchestrator:
             self._generate_undertaker_pokes(conversation_id, now)
             self._generate_spontaneous_topics(conversation_id, now)
 
-        results = self.check_impulse_all(now)
+        results = self.check_impulse_all(now, mesh_online=mesh_online)
 
         # Log summary
         checked = len(results)
