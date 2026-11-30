@@ -1399,6 +1399,10 @@ _keepalive_stop = threading.Event()
 _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
+# In-sync keep-alives in a row (~152 s) that end a stopped/signal_unlinked outage whose "up" was
+# lost. Mesh's graceful stop ends within 60 s (TimeoutStopSec), so this many cannot all fall in it.
+MESH_BACK_WITHOUT_UP_CHECKS = 4
+_DOWNTIME_SEVERITY = ("clean", "reboot", "crash", "tamper")  # merged gaps keep the most severe
 TAMPER_DOWNTIME_MARGIN_MS = 60_000  # a tamper alert this long before the last-alive time still counts
 _PROC_STAT = "/proc/stat"
 _mesh_state_lock = threading.Lock()  # read-and-change of the offline state is one step
@@ -1420,6 +1424,12 @@ def mesh_is_online() -> bool:
     return not memory.get_state("mesh_offline_since")
 
 
+def _mesh_offline_state() -> Tuple[Optional[int], Optional[str]]:
+    """(since, reason) while mesh is offline, else (None, None)."""
+    since = _state_int("mesh_offline_since")
+    return (since, memory.get_state("mesh_offline_reason")) if since is not None else (None, None)
+
+
 def _set_mesh_offline(reason: str) -> None:
     """Mesh went offline: stopped / signal_unlinked (its shutting_down push) or unreachable.
 
@@ -1427,8 +1437,7 @@ def _set_mesh_offline(reason: str) -> None:
     also misses keep-alives, and only its "up" may end that outage.
     """
     with _mesh_state_lock:
-        since = _state_int("mesh_offline_since")
-        previous = memory.get_state("mesh_offline_reason") if since is not None else None
+        since, previous = _mesh_offline_state()
         keep = since is not None and (
             previous == reason or (reason == "unreachable" and previous in ("stopped", "signal_unlinked")))
         if not keep:
@@ -1445,26 +1454,32 @@ def _set_mesh_offline(reason: str) -> None:
                      extra={"offline_since": since, "action": "mesh_signal_unlinked"})
 
 
-def _set_mesh_online(source: str, now_ms: Optional[int] = None) -> Optional[int]:
-    """Mesh is back: source "up", or "keepalive" (ends only an "unreachable" outage).
+def _set_mesh_online(source: str, now_ms: Optional[int] = None,
+                     in_sync_outage: Optional[int] = None) -> Optional[int]:
+    """Mesh is back: source "up", or "keepalive".
 
+    A keep-alive ends an "unreachable" outage at once. It ends a stopped/signal_unlinked outage
+    only when in_sync_outage is that outage's since: the keep-alive saw mesh in sync on
+    MESH_BACK_WITHOUT_UP_CHECKS checks in a row, all made during it (mesh's "up" was lost).
     Returns how long mesh was offline in ms, or None when it was not offline or this source
     may not end the outage.
     """
     now_ms = _now_ms() if now_ms is None else now_ms
     with _mesh_state_lock:
-        since = _state_int("mesh_offline_since")
+        since, reason = _mesh_offline_state()
         if since is None:
             return None
-        reason = memory.get_state("mesh_offline_reason")
-        if source == "keepalive" and reason != "unreachable":
+        if source == "keepalive" and reason != "unreachable" and in_sync_outage != since:
             return None  # mesh stopped on purpose (maybe still in its graceful stop): wait for "up"
         memory.set_state("mesh_offline_since", "")
         memory.set_state("mesh_offline_reason", "")
     duration = max(0, now_ms - since)
-    logger.info("Mesh online: outbound messages resume", extra={
-        "source": source, "reason": reason, "offline_ms": duration, "action": "mesh_online",
-    })
+    without_up = source == "keepalive" and reason != "unreachable"
+    logger.log(logging.WARNING if without_up else logging.INFO,
+               "Mesh online without its up: in sync on every check" if without_up
+               else "Mesh online: outbound messages resume", extra={
+                   "source": source, "reason": reason, "offline_ms": duration, "action": "mesh_online",
+               })
     return duration
 
 
@@ -1517,7 +1532,8 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
     """Why Joi was down since her last-alive time: tamper, reboot, clean or crash (first that fits).
 
     Run once at startup, before the keep-alive writes a new last-alive time. Stores the result as
-    pending_back_online. None on the first start (no last-alive time).
+    pending_back_online, merged with one not handled yet (earliest since, the more severe reason:
+    tamper > crash > reboot > clean, updated if either was). None on the first start.
     """
     last_alive = _state_int("joi_last_alive_at")
     if last_alive is None:
@@ -1533,10 +1549,20 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
     else:
         reason = "crash"
     result = {"since": last_alive, "until": now_ms, "reason": reason, "updated": bool(updated)}
+    pending = memory.get_state("pending_back_online")
+    if pending:  # an earlier gap not handled yet: one record from its start to now
+        earlier = json.loads(pending)
+        result = {
+            "since": min(earlier["since"], last_alive),
+            "until": now_ms,
+            "reason": max(earlier["reason"], reason, key=_DOWNTIME_SEVERITY.index),
+            "updated": bool(earlier["updated"]) or bool(updated),
+        }
     memory.set_state("pending_back_online", json.dumps(result))
     logger.info("Joi was down", extra={
-        "reason": reason, "down_ms": now_ms - last_alive, "updated": bool(updated),
-        "boot_time_known": boot is not None, "action": "joi_downtime",
+        "reason": result["reason"], "this_reason": reason, "down_ms": now_ms - result["since"],
+        "updated": result["updated"], "merged": bool(pending), "boot_time_known": boot is not None,
+        "action": "joi_downtime",
     })
     return result
 
@@ -1545,17 +1571,21 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
     """Ping mesh /config/status every 38 s so it sees Joi as alive; re-push config if mesh lost it.
 
     Also writes Joi's last-alive time, and keeps the mesh online state: 2 missed pings in a row
-    make mesh offline (unreachable); a ping that gets through ends an unreachable outage and
-    resends the dropped rows. Independent of the scheduler (an LLM generation can block that
-    for minutes).
+    make mesh offline (unreachable); a ping that gets through ends an unreachable outage, and 4
+    in-sync pings in a row end a stopped one whose "up" was lost. Either recovery resends the
+    dropped rows. Independent of the scheduler (an LLM generation can block that for minutes).
     """
-    failures = 0
+    failures = in_sync_checks = 0
+    in_sync_outage: Optional[int] = None  # the stopped outage (its since) the in-sync count belongs to
     while not stop.wait(MESH_KEEPALIVE_SECONDS):
-        reachable = False
+        reachable, reason, stopped_since = False, None, None
         try:
             _mark_alive(stop)
+            # Read before the ping: only pings sent after Joi knew of the stop count
+            since, why = _mesh_offline_state()
+            stopped_since = since if why in ("stopped", "signal_unlinked") else None
         except Exception as exc:
-            logger.error("Keep-alive: last-alive time not written", extra={
+            logger.error("Keep-alive: Joi's own state not written or read", extra={
                 "error_type": type(exc).__name__, "action": "joi_alive_write_failed",
             })
         try:
@@ -1568,12 +1598,19 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
         except Exception as exc:
             logger.debug("Keep-alive failed", extra={"error": str(exc), "action": "mesh_keepalive"})
         failures = 0 if reachable else failures + 1
+        # Any result but in_sync, or a different outage, starts the count again
+        if stopped_since is not None and reason == "in_sync":
+            in_sync_checks = in_sync_checks + 1 if stopped_since == in_sync_outage else 1
+            in_sync_outage = stopped_since
+        else:
+            in_sync_checks, in_sync_outage = 0, None
         try:
             if failures >= MESH_OFFLINE_AFTER_FAILURES:
                 _set_mesh_offline("unreachable")
             elif reachable:
                 online_at = _now_ms()
-                duration = _set_mesh_online("keepalive", online_at)
+                duration = _set_mesh_online("keepalive", online_at, in_sync_outage=(
+                    in_sync_outage if in_sync_checks >= MESH_BACK_WITHOUT_UP_CHECKS else None))
                 if duration is not None:
                     info = {"offline_since": online_at - duration, "online_at": online_at,
                             "missed": {}, "joi_quiet_since": None}
