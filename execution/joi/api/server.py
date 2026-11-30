@@ -68,7 +68,7 @@ from ingestion import run_auto_ingestion, INGESTION_DIR
 from llm import OllamaClient
 from memory import MemoryConsolidator, MemoryStore
 from memory.pinning import MAX_CORE_FACTS  # import here so a bad JOI_MAX_PINNED_FACTS fails at startup
-from memory.store import ago_label
+from memory.store import ago_label, duration_label
 
 # Import Wind module (path already set above)
 from wind import WindOrchestrator, WindConfig
@@ -4900,7 +4900,8 @@ def _send_to_mesh(
 
 # --- Resend what mesh lost (on its "up") ---
 
-RESEND_MAX_AGE_HOURS = 24  # a never-sent message older than this is marked failed, not resent
+RESEND_MAX_AGE_HOURS = 72  # a never-sent message older than this is marked failed, not resent
+RESEND_LABEL_AFTER_MINUTES = 15  # held for less than this: resent as is, no label
 _resend_pass_lock = threading.Lock()  # one resend pass at a time; an overlapping "up" waits
 _mesh_up_epoch: Optional[str] = None  # epoch of the newest "up"; every pass resolves against it
 _resend_thread: Optional[threading.Thread] = None  # the newest pass thread
@@ -4946,7 +4947,7 @@ def _resend_outbox_row(row: dict) -> None:
     second copy. Call only from _run_resend_pass (under _resend_pass_lock): resent is set
     nowhere else, so a claimed state of resent is this call's own. The label is built from
     meta.base_text (the original text), so a resend of a resend carries one label.
-    The 24 h limit counts from the first copy (meta.first_created_at, carried along every
+    The 72 h limit counts from the first copy (meta.first_created_at, carried along every
     resend), so a chain of resends across mesh restarts cannot go on forever.
     Resends are not stored in the message history.
     """
@@ -4973,16 +4974,21 @@ def _resend_outbox_row(row: dict) -> None:
         return
 
     base_text = meta.get("base_text") or row["text"]
-    if kind in ("reminder", "note_reminder"):
-        due_local = meta.get("due_local")
-        if due_local:
-            label = f"[Delayed: Joi's reminder for {due_local}, held up when she stopped] "
-        else:
-            label = "[Delayed: Joi's reminder, held up when she stopped] "
-    elif kind in ("alert", "tamper"):
-        label = ""
-    else:  # reply, reaction, command
-        label = "[Delayed: this was on its way when Joi stopped]\n"
+    delay_ms = int(time.time() * 1000) - first_created_at
+    label = ""
+    if kind in ("alert", "tamper") or delay_ms < RESEND_LABEL_AFTER_MINUTES * 60_000:
+        pass  # critical rows and short delays go out as they were
+    else:
+        held = duration_label(delay_ms)
+        if kind in ("reminder", "note_reminder"):
+            due_local = meta.get("due_local")
+            if due_local and delay_ms >= 24 * 3600 * 1000:
+                tz = memory.get_conversation_zoneinfo(row["conversation_id"])
+                due_local = f"{datetime.fromtimestamp(first_created_at / 1000, tz):%a} {due_local}"
+            for_when = f" for {due_local}" if due_local else ""
+            label = f"[Delayed {held}: Joi's reminder{for_when}, held up while she was offline] "
+        else:  # reply, reaction, command
+            label = f"[Delayed {held}: this was on its way when Joi went offline]\n"
 
     claimed = memory.set_outbox_state(old_id, "resent")
     if claimed is None or claimed["state"] != "resent":

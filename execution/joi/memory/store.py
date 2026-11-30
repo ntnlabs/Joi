@@ -673,6 +673,18 @@ def ago_label(ts_ms: int, tz: ZoneInfo, now: datetime) -> str:
     return f"{days} days ago"
 
 
+def duration_label(ms: int) -> str:
+    """Whole-unit length of a span, rounded down: "5 min", "1 hour", "3 hours", "2 days"."""
+    minutes = max(1, int(ms // 60_000))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes // 60
+    if hours < 24:
+        return "1 hour" if hours == 1 else f"{hours} hours"
+    days = hours // 24
+    return "1 day" if days == 1 else f"{days} days"
+
+
 def _fact_temporal_suffix(fact: "UserFact", now_ms: int, tz: ZoneInfo) -> str:
     """Return a parenthetical temporal annotation for a fact, or empty string if none."""
     parts = []
