@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Add api/ and parent dirs to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # api/
@@ -1356,20 +1356,23 @@ def _read_git_head(repo: Path) -> Optional[str]:
     return None
 
 
-def _check_code_update() -> None:
-    """Record when the code was updated, if the commit differs from last start."""
+def _check_code_update() -> bool:
+    """Record when the code was updated, if the commit differs from last start.
+
+    True when the code changed since the last start (never on the first start).
+    """
     try:
         commit = _read_git_head(REPO_ROOT)
     except OSError as e:
         logger.warning("Code version check skipped", extra={"error": str(e), "action": "code_version_skip"})
-        return
+        return False
     if not commit:
         logger.warning("Code version check skipped: no commit found", extra={"action": "code_version_skip"})
-        return
+        return False
     previous = memory.get_state("code_commit")
     if previous == commit:
         logger.info("Code version unchanged", extra={"commit": commit[:12], "action": "code_version"})
-        return
+        return False
     if previous:
         memory.set_state("code_updated_at", str(int(time.time() * 1000)))
         memory.add_alert("code_update")
@@ -1381,33 +1384,215 @@ def _check_code_update() -> None:
     else:
         logger.info("Code version recorded (first start)", extra={"commit": commit[:12], "action": "code_version"})
     memory.set_state("code_commit", commit)
+    return bool(previous)
 
+
+# --- Mesh online/offline, and why Joi herself was down ---
+# State lives in the store (system_state), so it survives a Joi restart; an empty value means unset:
+#   mesh_offline_since (ms) + mesh_offline_reason (stopped | signal_unlinked | unreachable)
+#   joi_last_alive_at (ms, keep-alive), joi_clean_stop_at (ms, shutdown), pending_back_online (JSON)
+# Offline on mesh's shutting_down push or after 2 missed keep-alives. Online on mesh's "up", or on a
+# keep-alive success after an "unreachable" offline only: mesh answers keep-alives during its graceful
+# stop, and a mesh that stopped on purpose is back only when it says so.
 
 _keepalive_stop = threading.Event()
 _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
+MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
+TAMPER_DOWNTIME_MARGIN_MS = 60_000  # a tamper alert this long before the last-alive time still counts
+_PROC_STAT = "/proc/stat"
+_mesh_state_lock = threading.Lock()  # read-and-change of the offline state is one step
+_alive_lock = threading.Lock()  # no last-alive write once shutdown wrote its clean-stop mark
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _state_int(key: str) -> Optional[int]:
+    """An epoch-ms state value, or None when unset."""
+    raw = memory.get_state(key)
+    return int(raw) if raw else None
+
+
+def mesh_is_online() -> bool:
+    """False while mesh is offline (outbound work waits). Persisted, so it survives a Joi restart."""
+    return not memory.get_state("mesh_offline_since")
+
+
+def _set_mesh_offline(reason: str) -> None:
+    """Mesh went offline: stopped / signal_unlinked (its shutting_down push) or unreachable.
+
+    Keeps the earliest since. "unreachable" never replaces mesh's own reason: a stopped mesh
+    also misses keep-alives, and only its "up" may end that outage.
+    """
+    with _mesh_state_lock:
+        since = _state_int("mesh_offline_since")
+        previous = memory.get_state("mesh_offline_reason") if since is not None else None
+        keep = since is not None and (
+            previous == reason or (reason == "unreachable" and previous in ("stopped", "signal_unlinked")))
+        if not keep:
+            memory.set_state("mesh_offline_reason", reason)  # reason first: since alone decides offline
+            if since is None:
+                since = _now_ms()
+                memory.set_state("mesh_offline_since", str(since))
+    if not keep:
+        logger.warning("Mesh offline: outbound messages wait", extra={
+            "reason": reason, "previous_reason": previous, "offline_since": since, "action": "mesh_offline",
+        })
+    if reason == "signal_unlinked":
+        logger.error("Mesh stopped: Signal unlinked its device, re-link it from Joi's phone",
+                     extra={"offline_since": since, "action": "mesh_signal_unlinked"})
+
+
+def _set_mesh_online(source: str, now_ms: Optional[int] = None) -> Optional[int]:
+    """Mesh is back: source "up", or "keepalive" (ends only an "unreachable" outage).
+
+    Returns how long mesh was offline in ms, or None when it was not offline or this source
+    may not end the outage.
+    """
+    now_ms = _now_ms() if now_ms is None else now_ms
+    with _mesh_state_lock:
+        since = _state_int("mesh_offline_since")
+        if since is None:
+            return None
+        reason = memory.get_state("mesh_offline_reason")
+        if source == "keepalive" and reason != "unreachable":
+            return None  # mesh stopped on purpose (maybe still in its graceful stop): wait for "up"
+        memory.set_state("mesh_offline_since", "")
+        memory.set_state("mesh_offline_reason", "")
+    duration = max(0, now_ms - since)
+    logger.info("Mesh online: outbound messages resume", extra={
+        "source": source, "reason": reason, "offline_ms": duration, "action": "mesh_online",
+    })
+    return duration
+
+
+def on_mesh_online(info: dict) -> None:
+    """Mesh is back and the resend pass for it has finished. Nothing to do yet.
+
+    info: offline_since (ms, None if Joi did not see mesh offline), online_at (ms), missed
+    ({conversation_id: dropped inbound count}, from mesh's "up") and joi_quiet_since (ms or None).
+    """
+    logger.debug("Mesh online: resend pass done", extra={
+        "offline_since": info.get("offline_since"), "missed_conversations": len(info.get("missed") or {}),
+        "action": "mesh_online_ready",
+    })
+
+
+def current_outage_ms() -> int:
+    """The longest gap right now: mesh offline so far, or Joi's own downtime not yet handled; else 0."""
+    now = _now_ms()
+    gaps = [0]
+    since = _state_int("mesh_offline_since")
+    if since is not None:
+        gaps.append(now - since)
+    pending = memory.get_state("pending_back_online")
+    if pending:
+        gap = json.loads(pending)
+        gaps.append(gap["until"] - gap["since"])
+    return max(gaps)
+
+
+def _mark_alive(stop: threading.Event) -> None:
+    """Write joi_last_alive_at = now, unless shutdown began (its clean-stop mark must stay the newer one)."""
+    with _alive_lock:
+        if not stop.is_set():
+            memory.set_state("joi_last_alive_at", str(_now_ms()))
+
+
+def _boot_time_ms() -> Optional[int]:
+    """System boot time (btime in /proc/stat), or None if it cannot be read."""
+    try:
+        with open(_PROC_STAT) as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1]) * 1000
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
+    """Why Joi was down since her last-alive time: tamper, reboot, clean or crash (first that fits).
+
+    Run once at startup, before the keep-alive writes a new last-alive time. Stores the result as
+    pending_back_online. None on the first start (no last-alive time).
+    """
+    last_alive = _state_int("joi_last_alive_at")
+    if last_alive is None:
+        return None
+    clean_stop = _state_int("joi_clean_stop_at")
+    boot = _boot_time_ms()  # unreadable: the reboot case is skipped, not guessed
+    if memory.has_alert_since("tamper", last_alive - TAMPER_DOWNTIME_MARGIN_MS):
+        reason = "tamper"
+    elif boot is not None and boot > last_alive:
+        reason = "reboot"
+    elif clean_stop is not None and clean_stop >= last_alive:
+        reason = "clean"
+    else:
+        reason = "crash"
+    result = {"since": last_alive, "until": now_ms, "reason": reason, "updated": bool(updated)}
+    memory.set_state("pending_back_online", json.dumps(result))
+    logger.info("Joi was down", extra={
+        "reason": reason, "down_ms": now_ms - last_alive, "updated": bool(updated),
+        "boot_time_known": boot is not None, "action": "joi_downtime",
+    })
+    return result
 
 
 def _mesh_keepalive_loop(stop: threading.Event) -> None:
     """Ping mesh /config/status every 38 s so it sees Joi as alive; re-push config if mesh lost it.
 
-    Independent of the scheduler (an LLM generation can block that for minutes).
+    Also writes Joi's last-alive time, and keeps the mesh online state: 2 missed pings in a row
+    make mesh offline (unreachable); a ping that gets through ends an unreachable outage and
+    resends the dropped rows. Independent of the scheduler (an LLM generation can block that
+    for minutes).
     """
+    failures = 0
     while not stop.wait(MESH_KEEPALIVE_SECONDS):
+        reachable = False
+        try:
+            _mark_alive(stop)
+        except Exception as exc:
+            logger.error("Keep-alive: last-alive time not written", extra={
+                "error_type": type(exc).__name__, "action": "joi_alive_write_failed",
+            })
         try:
             in_sync, reason = config_push_client.check_mesh_sync()
+            reachable = reason != "mesh_unreachable"
             if reason in ("mesh_empty", "mesh_drift"):
                 success, result = config_push_client.push_config(force=True)
                 logger.info("Keep-alive: config pushed to mesh" if success else "Keep-alive: config push failed",
                             extra={"reason": reason, "success": success, "action": "mesh_keepalive_push"})
         except Exception as exc:
             logger.debug("Keep-alive failed", extra={"error": str(exc), "action": "mesh_keepalive"})
+        failures = 0 if reachable else failures + 1
+        try:
+            if failures >= MESH_OFFLINE_AFTER_FAILURES:
+                _set_mesh_offline("unreachable")
+            elif reachable:
+                online_at = _now_ms()
+                duration = _set_mesh_online("keepalive", online_at)
+                if duration is not None:
+                    info = {"offline_since": online_at - duration, "online_at": online_at,
+                            "missed": {}, "joi_quiet_since": None}
+                    _start_resend_pass(None, then=lambda: on_mesh_online(info))
+        except Exception as exc:
+            logger.error("Keep-alive: mesh online state not updated", extra={
+                "error_type": type(exc).__name__, "action": "mesh_state_failed",
+            })
 
 
 def startup_event():
     """Start the message queue worker and scheduler on app startup."""
     global scheduler, _keepalive_thread
-    _check_code_update()
+    updated = _check_code_update()
+    # Before the keep-alive starts: it overwrites joi_last_alive_at
+    now = _now_ms()
+    _classify_downtime(now, updated)
+    if config_push_client is not None:  # no keep-alive, no last-alive time
+        memory.set_state("joi_last_alive_at", str(now))
     message_queue.start()
 
     # Create and configure scheduler if enabled
@@ -1438,6 +1623,7 @@ def startup_event():
             message_queue=message_queue,
             translate_outbound=_translate_text,
             generate_alert_message=_generate_alert_message,
+            is_mesh_online=mesh_is_online,
         )
         scheduler.start()
     if config_push_client is not None:
@@ -1459,11 +1645,22 @@ def startup_event():
 
 
 def shutdown_event():
-    """Stop the message queue worker, scheduler, and close connections on app shutdown."""
+    """Stop the message queue worker, scheduler, and close connections on app shutdown.
+
+    Writes the clean-stop mark last before the store closes; tamper and fail-hard stops
+    (os._exit) never get here, which is how the next start tells them apart.
+    """
     _keepalive_stop.set()
     if scheduler:
         scheduler.stop()
     message_queue.stop()
+    try:
+        with _alive_lock:
+            memory.set_state("joi_clean_stop_at", str(_now_ms()))
+    except Exception as exc:
+        logger.error("Clean-stop mark not written", extra={
+            "error_type": type(exc).__name__, "action": "joi_clean_stop_failed",
+        })
     memory.close()
     llm.close()
     logger.info("Joi API shutting down")
@@ -1626,7 +1823,8 @@ def _apply_message_status(payload: Optional[dict]) -> Tuple[int, dict]:
 
 
 def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
-    """shutting_down: the listed rows become dropped. up: start the resend pass, answer at once."""
+    """shutting_down: mesh offline, the listed rows become dropped. up: mesh online, start the
+    resend pass (then the online hook) in the background, answer at once."""
     if payload is None:
         return 400, {"status": "error", "error": "invalid_json"}
     event = payload.get("event")
@@ -1635,6 +1833,7 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
         unsent = payload.get("unsent")
         if not isinstance(unsent, list):
             return 400, {"status": "error", "error": "invalid_unsent"}
+        _set_mesh_offline("signal_unlinked" if payload.get("reason") == "signal_unlinked" else "stopped")
         dropped = kept = unknown = 0
         for message_id in unsent:
             if not isinstance(message_id, str) or not message_id:
@@ -1654,7 +1853,19 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
     if event == "up":
         if not isinstance(epoch, str) or not epoch:
             return 400, {"status": "error", "error": "invalid_epoch"}
-        _start_resend_pass(epoch)
+        online_at = _now_ms()
+        duration = _set_mesh_online("up", online_at)
+        missed = payload.get("missed")
+        quiet_since = payload.get("joi_quiet_since")
+        info = {
+            "offline_since": online_at - duration if duration is not None else None,
+            "online_at": online_at,
+            "missed": {cid: n for cid, n in missed.items() if isinstance(n, int) and not isinstance(n, bool) and n > 0}
+            if isinstance(missed, dict) else {},
+            "joi_quiet_since": quiet_since if isinstance(quiet_since, int) and not isinstance(quiet_since, bool) else None,
+        }
+        # The hook runs in the pass thread once the pass is done; this answer does not wait
+        _start_resend_pass(epoch, then=lambda: on_mesh_online(info))
         logger.info("Mesh up: resend pass started", extra={"epoch": epoch[:8], "action": "mesh_up"})
         return 200, {"status": "ok"}
     return 400, {"status": "error", "error": "invalid_event"}
@@ -4907,27 +5118,47 @@ _mesh_up_epoch: Optional[str] = None  # epoch of the newest "up"; every pass res
 _resend_thread: Optional[threading.Thread] = None  # the newest pass thread
 
 
-def _start_resend_pass(epoch: str) -> threading.Thread:
-    """Remember the newest mesh epoch and resolve lost rows in a background thread."""
+def _start_resend_pass(epoch: Optional[str], then: Optional[Callable[[], None]] = None) -> threading.Thread:
+    """Resolve lost rows in a background thread, then call `then` (the online hook) in it.
+
+    epoch: the newest mesh epoch (from "up"), remembered for every later pass; None for a
+    keep-alive recovery, which resolves dropped rows only (mesh's epoch is not known then).
+    """
     global _mesh_up_epoch, _resend_thread
-    _mesh_up_epoch = epoch
-    thread = threading.Thread(target=_run_resend_pass, name="mesh-resend", daemon=True)
+    if epoch is not None:
+        _mesh_up_epoch = epoch
+
+    def run() -> None:
+        _run_resend_pass(dropped_only=epoch is None)
+        if then is not None:
+            try:
+                then()
+            except Exception as exc:
+                logger.error("Mesh online hook failed", extra={
+                    "error_type": type(exc).__name__, "action": "mesh_online_hook_failed",
+                })
+
+    thread = threading.Thread(target=run, name="mesh-resend", daemon=True)
     _resend_thread = thread
     thread.start()
     return thread
 
 
-def _run_resend_pass() -> None:
+def _run_resend_pass(dropped_only: bool = False) -> None:
     """Resolve every row mesh lost: queued/stalled from another epoch, and every dropped row.
 
     Uses the newest "up" epoch, read under the lock, so a pass that waited for an earlier one
-    never resends what mesh accepted in its current epoch.
+    never resends what mesh accepted in its current epoch. dropped_only (keep-alive recovery):
+    dropped rows only, queued/stalled stay for mesh's next "up".
     """
     with _resend_pass_lock:
         epoch = _mesh_up_epoch
         try:
-            rows = memory.get_outbox_in_states(["queued", "stalled", "dropped"])
-            lost = [r for r in rows if r["state"] == "dropped" or r["mesh_epoch"] != epoch]
+            if dropped_only:
+                lost = memory.get_outbox_in_states(["dropped"])
+            else:
+                rows = memory.get_outbox_in_states(["queued", "stalled", "dropped"])
+                lost = [r for r in rows if r["state"] == "dropped" or r["mesh_epoch"] != epoch]
             for row in lost:
                 _resend_outbox_row(row)
         except Exception as exc:
@@ -4936,7 +5167,9 @@ def _run_resend_pass() -> None:
                 "error_type": type(exc).__name__, "error": str(exc), "action": "mesh_resend_error",
             })
             return
-        logger.info("Resend pass done", extra={"rows": len(lost), "epoch": (epoch or "")[:8], "action": "mesh_resend_done"})
+        logger.info("Resend pass done", extra={
+            "rows": len(lost), "epoch": (epoch or "")[:8], "dropped_only": dropped_only, "action": "mesh_resend_done",
+        })
 
 
 def _resend_outbox_row(row: dict) -> None:

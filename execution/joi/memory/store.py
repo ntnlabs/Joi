@@ -2469,6 +2469,13 @@ class MemoryStore:
         conn.commit()
         return cursor.lastrowid
 
+    def has_alert_since(self, kind: str, since_ms: int) -> bool:
+        """True if an alert of this kind was created at or after since_ms (delivered or not)."""
+        row = self._connect().execute(
+            "SELECT 1 FROM joi_alerts WHERE kind = ? AND created_at >= ? LIMIT 1", (kind, since_ms)
+        ).fetchone()
+        return row is not None
+
     def get_pending_alerts(self) -> List[Dict[str, Any]]:
         """Return undelivered alerts, oldest first."""
         conn = self._connect()

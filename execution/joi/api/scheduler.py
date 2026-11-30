@@ -101,6 +101,7 @@ class Scheduler:
         self._message_queue = None
         self._translate_outbound: Optional[Callable] = None
         self._generate_alert_message: Optional[Callable] = None
+        self._is_mesh_online: Optional[Callable[[], bool]] = None  # None: mesh always counts as online
         # Wind/wake-up message_ids mesh reported sent; filled by on_outbox_state (endpoint
         # thread, no DB work there), drained by _tick on the scheduler thread
         self._sent_outbox_ids: "queue.Queue[str]" = queue.Queue()
@@ -131,6 +132,7 @@ class Scheduler:
         message_queue=None,
         translate_outbound: Optional[Callable] = None,
         generate_alert_message: Optional[Callable] = None,
+        is_mesh_online: Optional[Callable[[], bool]] = None,
     ):
         """Set dependencies after construction to avoid circular imports."""
         self._memory = memory
@@ -154,6 +156,14 @@ class Scheduler:
         self._message_queue = message_queue
         self._translate_outbound = translate_outbound
         self._generate_alert_message = generate_alert_message
+        self._is_mesh_online = is_mesh_online
+
+    def _mesh_offline(self) -> bool:
+        """True while mesh is offline: Wind, wake-ups, reminders, alerts and re-posts wait.
+
+        Internal work and the tamper alert do not.
+        """
+        return self._is_mesh_online is not None and not self._is_mesh_online()
 
     def _due_local(self, due, conversation_id: str) -> str:
         """Due time as HH:MM in the conversation's local time zone (due: aware datetime or ISO string)."""
@@ -784,6 +794,8 @@ class Scheduler:
             return False
         if now < state.wakeup_send_at:
             return False
+        if self._mesh_offline():
+            return False  # stays scheduled; goes out once mesh is back
         if self._memory and self._memory.has_wind_in_flight(conversation_id):
             return False  # the last Wind/wake-up message is still on its way
         return not self._in_quiet_hours(conversation_id, now, tz)
@@ -816,6 +828,8 @@ class Scheduler:
         """
         if not self._memory or not self._generate_alert_message:
             return
+        if self._mesh_offline():
+            return  # alerts stay pending until mesh is back
         alerts = self._filter_alerts_in_flight(self._memory.get_pending_alerts())
         if not alerts:
             return
@@ -1118,10 +1132,12 @@ class Scheduler:
         accepted). unsent rows younger than 30 min are re-posted with the same message_id so
         mesh can dedupe; older ones become dropped and are resent by mesh's next "up".
         Wind/wake-up rows are never re-posted. Stops at the first re-post mesh still does not
-        take, so an unreachable mesh costs one attempt per tick. Logs ids and counts only.
+        take, so an unreachable mesh costs one attempt per tick. While mesh is offline nothing is
+        re-posted (the drop rules still run). Logs ids and counts only.
         """
         if not self._memory or not self._send_to_mesh:
             return
+        offline = self._mesh_offline()
         now_ms = int(time.time() * 1000)
         stale = self._memory.drop_stale_in_flight(now_ms - _IN_FLIGHT_GIVE_UP_MINUTES * 60 * 1000)
         if stale:
@@ -1138,7 +1154,7 @@ class Scheduler:
                         "message_id": message_id, "kind": kind, "action": "outbox_unsent_dropped",
                     })
                 continue
-            if kind in ("wind", "wakeup"):
+            if kind in ("wind", "wakeup") or offline:
                 continue
             self._send_to_mesh(
                 recipient_id=row["recipient_id"],
@@ -1346,6 +1362,22 @@ class Scheduler:
             for conv_id in (self._wind_orchestrator.config.allowlist or []):
                 self.record_sent_for_conversation(conv_id)
 
+            # Mesh offline: nothing would reach anyone, so Wind neither decides nor generates
+            if self._mesh_offline():
+                config = self._wind_orchestrator.config
+                if config.enabled:
+                    for conv_id in (config.allowlist or []):
+                        self._wind_orchestrator.decision_logger.log_decision(
+                            conversation_id=conv_id,
+                            eligible=False,
+                            decision="skip",
+                            impulse_score=0.0,
+                            threshold=config.impulse_threshold,
+                            skip_reason="mesh_offline",
+                        )
+                    logger.debug("Wind skipped: mesh offline", extra={"action": "wind_mesh_offline"})
+                return
+
             # Run Wind tick - returns list of (conv_id, should_send, skip_reason, topic, score,
             #                                    accumulated_impulse, threshold_offset, threshold)
             # Note: tick() evaluates gates at tick time. The scheduler then does slow LLM generation
@@ -1452,6 +1484,8 @@ class Scheduler:
         """Check for due reminders and send them."""
         if not self._reminder_manager or not self._generate_reminder_message:
             return
+        if self._mesh_offline():
+            return  # due reminders stay pending and fire once mesh is back
         try:
             due_reminders = self._reminder_manager.get_due()
         except Exception as e:
@@ -1583,6 +1617,8 @@ class Scheduler:
         """Check for notes with a past remind_at and send soft notifications."""
         if not self._note_manager:
             return
+        if self._mesh_offline():
+            return  # flagged notes stay flagged and go out once mesh is back
         try:
             due_notes = self._note_manager.get_due_reminders()
         except Exception as e:
