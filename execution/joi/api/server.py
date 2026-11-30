@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Add api/ and parent dirs to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # api/
@@ -1390,6 +1390,7 @@ def _check_code_update() -> bool:
 # --- Mesh online/offline, and why Joi herself was down ---
 # State lives in the store (system_state), so it survives a Joi restart; an empty value means unset:
 #   mesh_offline_since (ms) + mesh_offline_reason (stopped | signal_unlinked | unreachable)
+#   + mesh_offline_stop_at (ms, the latest stop mesh announced: the keep-alive's in-sync count token)
 #   joi_last_alive_at (ms, keep-alive), joi_clean_stop_at (ms, shutdown), pending_back_online (JSON)
 # Offline on mesh's shutting_down push or after 2 missed keep-alives. Online on mesh's "up", or on a
 # keep-alive success after an "unreachable" offline only: mesh answers keep-alives during its graceful
@@ -1424,30 +1425,47 @@ def mesh_is_online() -> bool:
     return not memory.get_state("mesh_offline_since")
 
 
-def _mesh_offline_state() -> Tuple[Optional[int], Optional[str]]:
-    """(since, reason) while mesh is offline, else (None, None)."""
+def _mesh_offline_state() -> Tuple[Optional[int], Optional[str], Optional[int]]:
+    """(since, reason, stop token) while mesh is offline, else (None, None, None).
+
+    The stop token is the time of the latest stop mesh announced (since if none is stored).
+    """
     since = _state_int("mesh_offline_since")
-    return (since, memory.get_state("mesh_offline_reason")) if since is not None else (None, None)
+    if since is None:
+        return None, None, None
+    return since, memory.get_state("mesh_offline_reason"), _state_int("mesh_offline_stop_at") or since
 
 
 def _set_mesh_offline(reason: str) -> None:
     """Mesh went offline: stopped / signal_unlinked (its shutting_down push) or unreachable.
 
-    Keeps the earliest since. "unreachable" never replaces mesh's own reason: a stopped mesh
-    also misses keep-alives, and only its "up" may end that outage.
+    Keeps the earliest since. Every stop mesh announces gets a new stop token (a new graceful
+    stop: the keep-alive's in-sync count starts again). The reason is mesh's latest, but
+    signal_unlinked stays until mesh is online. "unreachable" never replaces mesh's own reason:
+    a stopped mesh also misses keep-alives.
     """
+    announced = reason != "unreachable"
     with _mesh_state_lock:
-        since, previous = _mesh_offline_state()
-        keep = since is not None and (
-            previous == reason or (reason == "unreachable" and previous in ("stopped", "signal_unlinked")))
-        if not keep:
-            memory.set_state("mesh_offline_reason", reason)  # reason first: since alone decides offline
-            if since is None:
-                since = _now_ms()
-                memory.set_state("mesh_offline_since", str(since))
-    if not keep:
+        since, previous, token = _mesh_offline_state()
+        if announced:
+            new_reason = "signal_unlinked" if "signal_unlinked" in (reason, previous) else reason
+            token = max(_now_ms(), (token or 0) + 1)  # strictly newer than the last one
+            memory.set_state("mesh_offline_stop_at", str(token))
+        else:
+            new_reason = previous if previous in ("stopped", "signal_unlinked") else reason
+        changed = since is None or new_reason != previous
+        if new_reason != previous:
+            memory.set_state("mesh_offline_reason", new_reason)  # before since: since alone decides offline
+        if since is None:
+            since = _now_ms()
+            memory.set_state("mesh_offline_since", str(since))
+    if changed:
         logger.warning("Mesh offline: outbound messages wait", extra={
-            "reason": reason, "previous_reason": previous, "offline_since": since, "action": "mesh_offline",
+            "reason": new_reason, "previous_reason": previous, "offline_since": since, "action": "mesh_offline",
+        })
+    elif announced:
+        logger.info("Mesh announced another stop: the in-sync count starts again", extra={
+            "reason": new_reason, "offline_since": since, "action": "mesh_stop_again",
         })
     if reason == "signal_unlinked":
         logger.error("Mesh stopped: Signal unlinked its device, re-link it from Joi's phone",
@@ -1455,24 +1473,25 @@ def _set_mesh_offline(reason: str) -> None:
 
 
 def _set_mesh_online(source: str, now_ms: Optional[int] = None,
-                     in_sync_outage: Optional[int] = None) -> Optional[int]:
+                     in_sync_stop: Optional[int] = None) -> Optional[int]:
     """Mesh is back: source "up", or "keepalive".
 
     A keep-alive ends an "unreachable" outage at once. It ends a stopped/signal_unlinked outage
-    only when in_sync_outage is that outage's since: the keep-alive saw mesh in sync on
-    MESH_BACK_WITHOUT_UP_CHECKS checks in a row, all made during it (mesh's "up" was lost).
-    Returns how long mesh was offline in ms, or None when it was not offline or this source
-    may not end the outage.
+    only when in_sync_stop is the current stop token: the keep-alive saw mesh in sync on
+    MESH_BACK_WITHOUT_UP_CHECKS checks in a row, all made after mesh's latest stop announcement
+    (mesh's "up" was lost). Returns how long mesh was offline in ms, or None when it was not
+    offline or this source may not end the outage.
     """
     now_ms = _now_ms() if now_ms is None else now_ms
     with _mesh_state_lock:
-        since, reason = _mesh_offline_state()
+        since, reason, token = _mesh_offline_state()
         if since is None:
             return None
-        if source == "keepalive" and reason != "unreachable" and in_sync_outage != since:
+        if source == "keepalive" and reason != "unreachable" and in_sync_stop != token:
             return None  # mesh stopped on purpose (maybe still in its graceful stop): wait for "up"
         memory.set_state("mesh_offline_since", "")
         memory.set_state("mesh_offline_reason", "")
+        memory.set_state("mesh_offline_stop_at", "")
     duration = max(0, now_ms - since)
     without_up = source == "keepalive" and reason != "unreachable"
     logger.log(logging.WARNING if without_up else logging.INFO,
@@ -1487,11 +1506,13 @@ def on_mesh_online(info: dict) -> None:
     """Mesh is back and the resend pass for it has finished. Nothing to do yet.
 
     info: offline_since (ms, None if Joi did not see mesh offline), online_at (ms), missed
-    ({conversation_id: dropped inbound count}, from mesh's "up") and joi_quiet_since (ms or None).
+    ({conversation_id: dropped inbound count}, from mesh's "up"), joi_quiet_since (ms or None)
+    and resend_ok (False when the resend pass ended early on an error: held messages may not
+    have gone out).
     """
     logger.debug("Mesh online: resend pass done", extra={
         "offline_since": info.get("offline_since"), "missed_conversations": len(info.get("missed") or {}),
-        "action": "mesh_online_ready",
+        "resend_ok": info.get("resend_ok"), "action": "mesh_online_ready",
     })
 
 
@@ -1576,14 +1597,14 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
     dropped rows. Independent of the scheduler (an LLM generation can block that for minutes).
     """
     failures = in_sync_checks = 0
-    in_sync_outage: Optional[int] = None  # the stopped outage (its since) the in-sync count belongs to
+    in_sync_stop: Optional[int] = None  # the stop token the in-sync count belongs to
     while not stop.wait(MESH_KEEPALIVE_SECONDS):
-        reachable, reason, stopped_since = False, None, None
+        reachable, reason, stop_token = False, None, None
         try:
             _mark_alive(stop)
-            # Read before the ping: only pings sent after Joi knew of the stop count
-            since, why = _mesh_offline_state()
-            stopped_since = since if why in ("stopped", "signal_unlinked") else None
+            # Read before the ping: only pings sent after Joi knew of the latest stop count
+            _, why, token = _mesh_offline_state()
+            stop_token = token if why in ("stopped", "signal_unlinked") else None
         except Exception as exc:
             logger.error("Keep-alive: Joi's own state not written or read", extra={
                 "error_type": type(exc).__name__, "action": "joi_alive_write_failed",
@@ -1598,23 +1619,22 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
         except Exception as exc:
             logger.debug("Keep-alive failed", extra={"error": str(exc), "action": "mesh_keepalive"})
         failures = 0 if reachable else failures + 1
-        # Any result but in_sync, or a different outage, starts the count again
-        if stopped_since is not None and reason == "in_sync":
-            in_sync_checks = in_sync_checks + 1 if stopped_since == in_sync_outage else 1
-            in_sync_outage = stopped_since
+        # Any result but in_sync, or a new stop announced by mesh, starts the count again
+        if stop_token is not None and reason == "in_sync":
+            in_sync_checks = in_sync_checks + 1 if stop_token == in_sync_stop else 1
+            in_sync_stop = stop_token
         else:
-            in_sync_checks, in_sync_outage = 0, None
+            in_sync_checks, in_sync_stop = 0, None
         try:
             if failures >= MESH_OFFLINE_AFTER_FAILURES:
                 _set_mesh_offline("unreachable")
             elif reachable:
                 online_at = _now_ms()
-                duration = _set_mesh_online("keepalive", online_at, in_sync_outage=(
-                    in_sync_outage if in_sync_checks >= MESH_BACK_WITHOUT_UP_CHECKS else None))
+                duration = _set_mesh_online("keepalive", online_at, in_sync_stop=(
+                    in_sync_stop if in_sync_checks >= MESH_BACK_WITHOUT_UP_CHECKS else None))
                 if duration is not None:
-                    info = {"offline_since": online_at - duration, "online_at": online_at,
-                            "missed": {}, "joi_quiet_since": None}
-                    _start_resend_pass(None, then=lambda: on_mesh_online(info))
+                    _start_resend_pass(None, online_info={"offline_since": online_at - duration, "online_at": online_at,
+                                                          "missed": {}, "joi_quiet_since": None})
         except Exception as exc:
             logger.error("Keep-alive: mesh online state not updated", extra={
                 "error_type": type(exc).__name__, "action": "mesh_state_failed",
@@ -1902,7 +1922,7 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
             "joi_quiet_since": quiet_since if isinstance(quiet_since, int) and not isinstance(quiet_since, bool) else None,
         }
         # The hook runs in the pass thread once the pass is done; this answer does not wait
-        _start_resend_pass(epoch, then=lambda: on_mesh_online(info))
+        _start_resend_pass(epoch, online_info=info)
         logger.info("Mesh up: resend pass started", extra={"epoch": epoch[:8], "action": "mesh_up"})
         return 200, {"status": "ok"}
     return 400, {"status": "error", "error": "invalid_event"}
@@ -5155,21 +5175,23 @@ _mesh_up_epoch: Optional[str] = None  # epoch of the newest "up"; every pass res
 _resend_thread: Optional[threading.Thread] = None  # the newest pass thread
 
 
-def _start_resend_pass(epoch: Optional[str], then: Optional[Callable[[], None]] = None) -> threading.Thread:
-    """Resolve lost rows in a background thread, then call `then` (the online hook) in it.
+def _start_resend_pass(epoch: Optional[str], online_info: Optional[dict] = None) -> threading.Thread:
+    """Resolve lost rows in a background thread, then call on_mesh_online in it.
 
     epoch: the newest mesh epoch (from "up"), remembered for every later pass; None for a
     keep-alive recovery, which resolves dropped rows only (mesh's epoch is not known then).
+    online_info: this recovery's hook info (bound now, so a later recovery cannot change it);
+    the hook gets it plus resend_ok (False when the pass ended early on an error).
     """
     global _mesh_up_epoch, _resend_thread
     if epoch is not None:
         _mesh_up_epoch = epoch
 
     def run() -> None:
-        _run_resend_pass(dropped_only=epoch is None)
-        if then is not None:
+        resend_ok = _run_resend_pass(dropped_only=epoch is None)
+        if online_info is not None:
             try:
-                then()
+                on_mesh_online({**online_info, "resend_ok": resend_ok})
             except Exception as exc:
                 logger.error("Mesh online hook failed", extra={
                     "error_type": type(exc).__name__, "action": "mesh_online_hook_failed",
@@ -5181,12 +5203,13 @@ def _start_resend_pass(epoch: Optional[str], then: Optional[Callable[[], None]] 
     return thread
 
 
-def _run_resend_pass(dropped_only: bool = False) -> None:
+def _run_resend_pass(dropped_only: bool = False) -> bool:
     """Resolve every row mesh lost: queued/stalled from another epoch, and every dropped row.
 
     Uses the newest "up" epoch, read under the lock, so a pass that waited for an earlier one
     never resends what mesh accepted in its current epoch. dropped_only (keep-alive recovery):
-    dropped rows only, queued/stalled stay for mesh's next "up".
+    dropped rows only, queued/stalled stay for mesh's next "up". True when the pass completed,
+    False when it ended early on an error.
     """
     with _resend_pass_lock:
         epoch = _mesh_up_epoch
@@ -5203,10 +5226,11 @@ def _run_resend_pass(dropped_only: bool = False) -> None:
             logger.error("Resend pass failed", extra={
                 "error_type": type(exc).__name__, "error": str(exc), "action": "mesh_resend_error",
             })
-            return
+            return False
         logger.info("Resend pass done", extra={
             "rows": len(lost), "epoch": (epoch or "")[:8], "dropped_only": dropped_only, "action": "mesh_resend_done",
         })
+        return True
 
 
 def _resend_outbox_row(row: dict) -> None:
