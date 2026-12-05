@@ -70,6 +70,9 @@ Mesh starts in a waiting state and accepts one unauthenticated `/config/sync` pu
 After that, all communication is HMAC-authenticated. The key is memory-only; restarting mesh
 clears it and Joi re-bootstraps within 60 s.
 
+signal-cli also starts only after that push (and stops again while Joi is away), so until Joi is
+running the journal shows "Waiting for config push from Joi" and no signal-cli process exists.
+
 Protect permissions after editing:
 
 ```bash

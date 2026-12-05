@@ -5,9 +5,16 @@
 **Mesh is stateless.** It stores nothing on disk - all config comes from Joi via config push.
 
 On startup:
-1. Mesh starts with empty policy (denies all messages)
+1. Mesh starts with empty policy (denies all messages); signal-cli is not started yet
 2. Joi pushes config via `/config/sync` endpoint
-3. Mesh applies config in memory and starts processing
+3. Mesh applies config in memory, then starts signal-cli in the background and starts processing
+
+signal-cli runs only while Joi is alive: while it is stopped, senders' phones show messages as
+not delivered. Joi's push carries how long the outage was (`outage_ms`, next to the config, not
+part of its hash); from 15 minutes on, every inbound message that waited on Signal's server is
+dropped (judged by the envelope's `serverReceivedTimestamp`), shorter outages deliver them all.
+4 s after signal-cli is ready, mesh tells Joi it is up, with the dropped message counts per
+conversation.
 
 On restart:
 1. Config is lost (by design - no traces)
@@ -146,7 +153,7 @@ All requests between Joi and mesh are authenticated with HMAC-SHA256:
 2. Mesh stores new key in memory; keeps old key for 60-second grace period
 3. Both keys valid during grace period; old key expires after grace period
 
-**Key staleness:** If Joi goes silent for 2 consecutive watchdog cycles (~120 s), mesh clears the key and returns to waiting state. Joi re-bootstraps automatically on next contact.
+**Key staleness:** If Joi goes silent for 2 consecutive watchdog cycles (~120 s), mesh clears the key, stops signal-cli gracefully and returns to waiting state. Joi re-bootstraps automatically on next contact, which starts signal-cli again.
 
 The HMAC key is never written to disk on mesh. Restart clears it; Joi re-bootstraps within ~60 s.
 
@@ -202,7 +209,7 @@ Policy is managed on Joi at `/var/lib/joi/policy/mesh-policy.json` and pushed to
 
 ### Startup Health Check
 
-The worker verifies signal-cli connectivity on startup by calling `listAccounts`. If this fails, the worker exits immediately with an error. Check:
+The worker verifies signal-cli connectivity when it starts signal-cli after Joi's config push, by calling `listAccounts`. If this fails, the worker stops with exit code 1 and systemd starts it fresh (if Signal unlinked the device, it stops with 78 and stays stopped). Check:
 
 ```bash
 # Test signal-cli directly

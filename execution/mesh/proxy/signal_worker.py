@@ -545,18 +545,44 @@ _shutdown_started = threading.Lock()  # taken once (never released): one shutdow
 # Signal unlinked this device: same exit code as Joi's tamper stop; the unit's
 # RestartPreventExitStatus=78 keeps mesh stopped until someone re-links and starts it
 UNLINKED_EXIT_CODE = 78
-_shutdown_reason = "stop"  # sent with the shutting_down push: "stop" (SIGTERM/SIGINT) or "signal_unlinked"
-_exit_code = 0  # main() exits with this once the shutdown is done (UNLINKED_EXIT_CODE after an unlink)
+# Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", or "signal_cli_failed"
+# (signal-cli did not start after Joi's push; Joi treats it as a stop)
+_shutdown_reason = "stop"
+_exit_code = 0  # main() exits with this once the shutdown is done (78 after an unlink, 1 after a failed start)
 _outbound_accept_lock = threading.Lock()  # the outbound route queues under it; the flush waits for it
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
 MAX_RECEIPT_TIMESTAMPS = 100  # timestamps handled per receipt; the rest are ignored
 STATUS_PATH = "/api/v1/message/status"
 LIFECYCLE_PATH = "/api/v1/mesh/lifecycle"
 _status_notifier: Optional[StatusNotifier] = None  # created in main(); pushes states to Joi
-# True until the first /config/sync of this queue lifetime (startup or after a staleness flush)
-# has been applied: then "up" is pushed. Set by the watchdog, read by the Flask handler.
+# True until "up" is pushed for this queue lifetime (startup or after a staleness flush): the
+# signal-cli bring-up that follows Joi's config push pushes it. Set by the watchdog's flush.
 _up_pending = True
 _up_pending_lock = threading.Lock()
+
+# signal-cli runs only while Joi is alive: not at mesh start; Joi's first successful config push
+# starts it (one bring-up in the background), the staleness flush stops it again (pause). All
+# starting and stopping happens in one worker thread at a time, never in a request handler.
+BACKLOG_SETTLE_SECONDS = 4  # the backlog burst after signal-cli is ready: "up" waits this long, and
+#                             without a server timestamp an envelope in this time counts as backlog
+CLI_WAIT_SECONDS = 0.25  # while signal-cli is not running the receive loop looks for it this often
+_cli_lock = threading.Lock()  # guards the _cli_* state, the backlog rule, missed and the counts
+_cli_state = "stopped"  # stopped (not started yet, or paused while Joi is away) | starting | running | stopping
+_cli_worker: Optional[threading.Thread] = None  # the thread starting or stopping signal-cli, if any
+_cli_want: Optional[Tuple[Any, Any]] = None  # (outage_ms, backlog_drop_after_ms) of the push that wants signal-cli running; None: paused
+_cli_pauses = 0  # staleness pauses so far: a bring-up that sees this change ends itself
+_joi_quiet_since_ms: Optional[int] = None  # Joi's last contact before the latest staleness pause, for "up"
+# The backlog rule of the current signal-cli run, set before signal-cli is published
+_backlog_drop = False  # Joi's outage reached its threshold: drop everything that waited on Signal's server
+_cli_started_at_ms = 0  # when this run became ready (mesh clock, ms)
+_missed: Dict[str, int] = {}  # dropped messages per conversation, until "up" carries them
+_missed_reported = False  # "up" has taken _missed: a later drop is only logged
+_backlog_counts: Dict[str, int] = {}  # dropped envelopes by kind: message, receipt, typing, other
+
+
+def _now_ms() -> int:
+    """Mesh's wall clock in ms (Signal's server timestamps are compared with it)."""
+    return int(time.time() * 1000)
 
 
 def _joi_alive() -> bool:
@@ -583,30 +609,313 @@ def _notify_outbound_state(item: Dict[str, Any], state: str, extra: Dict[str, An
 
 
 def _flush_for_stale_joi() -> None:
-    """Joi went stale: forget everything queued for it; "up" follows its next config push."""
-    global _outbound_epoch, _up_pending
+    """Joi went stale: forget everything queued for it and pause signal-cli (senders' phones then
+    show "not delivered"); Joi's next config push starts it again, then "up" follows."""
+    global _outbound_epoch, _up_pending, _joi_quiet_since_ms
     dropped_pushes = _status_notifier.clear() if _status_notifier is not None else 0
     dropped_messages = _outbound_queue.clear()
     _outbound_epoch = uuid.uuid4().hex
     with _up_pending_lock:
         _up_pending = True
-    logger.warning("Joi stale: flushed notifier and outbound queue", extra={
+    with _cli_lock:
+        _joi_quiet_since_ms = int(_last_joi_contact * 1000) if _last_joi_contact > 0 else None
+    _pause_signal_cli()
+    logger.warning("Joi stale: flushed notifier and outbound queue, pausing signal-cli", extra={
         "dropped_pushes": dropped_pushes,
         "dropped_messages": len(dropped_messages),
         "action": "stale_flush",
     })
 
 
-def _push_up_if_pending() -> None:
-    """After a successful config sync: tell Joi mesh's queue started empty (once per lifetime)."""
+def _push_up_if_pending(joi_quiet_since: Optional[int], missed: Dict[str, int]) -> bool:
+    """signal-cli is up for Joi: tell Joi mesh's queue started empty (once per lifetime), when Joi
+    went quiet (None unless this start follows a staleness pause) and the dropped messages per
+    conversation. Returns True when pushed."""
     global _up_pending
     with _up_pending_lock:
         if not _up_pending:
-            return
+            return False
         _up_pending = False
         epoch = _outbound_epoch
     if _status_notifier is not None:
-        _status_notifier.push(LIFECYCLE_PATH, {"event": "up", "epoch": epoch, "unsent": []}, None)
+        _status_notifier.push(LIFECYCLE_PATH, {
+            "event": "up", "epoch": epoch, "unsent": [], "joi_quiet_since": joi_quiet_since, "missed": missed,
+        }, None)
+    return True
+
+
+# --- signal-cli follows Joi ---
+
+def _request_signal_cli(outage_ms: Any, drop_after_ms: Any) -> None:
+    """Joi's config push was applied: Joi is alive, so signal-cli should run.
+
+    Starts the worker when signal-cli is stopped; while it is starting or running nothing more
+    happens (one bring-up per push storm). The first push since the pause sets the backlog rule.
+    Never waits, so the request handler answers at once.
+    """
+    global _cli_want
+    with _cli_lock:
+        if _shutting_down.is_set():
+            return
+        if _cli_want is None:
+            _cli_want = (outage_ms, drop_after_ms)
+        _wake_cli_worker_locked()
+
+
+def _pause_signal_cli() -> None:
+    """Joi went stale: signal-cli stops gracefully (in the worker) until Joi's next config push."""
+    global _cli_want, _cli_pauses
+    with _cli_lock:
+        _cli_want = None
+        _cli_pauses += 1
+        _wake_cli_worker_locked()
+
+
+def _wake_cli_worker_locked() -> None:
+    """Start the worker when signal-cli must be started or stopped and none runs (caller holds _cli_lock)."""
+    global _cli_worker
+    if _cli_worker is not None or _shutting_down.is_set():
+        return
+    if (_cli_want is not None and _cli_state == "stopped") or (_cli_want is None and _cli_state == "running"):
+        _cli_worker = threading.Thread(target=_cli_worker_loop, name="signal-cli-control", daemon=True)
+        _cli_worker.start()
+
+
+def _cli_worker_loop() -> None:
+    """The one thread that starts and stops signal-cli, until it is as Joi needs it.
+
+    Starts nothing once shutdown has begun: main() waits for this thread, then closes a running
+    signal-cli itself. An unexpected error stops mesh (exit 1) rather than leave signal-cli unknown.
+    """
+    global _cli_worker, _cli_state
+    while True:
+        with _cli_lock:  # deciding to end and clearing _cli_worker is one step: no request is lost
+            if not _shutting_down.is_set() and _cli_want is not None and _cli_state == "stopped":
+                _cli_state = "starting"
+                want, pauses = _cli_want, _cli_pauses
+            elif not _shutting_down.is_set() and _cli_want is None and _cli_state == "running":
+                _cli_state = "stopping"
+                want, pauses = None, _cli_pauses
+            else:
+                _cli_worker = None
+                return
+        try:
+            if want is not None:
+                _bring_up_signal_cli(want[0], want[1], pauses)
+            else:
+                _stop_paused_signal_cli()
+        except Exception as exc:  # noqa: BLE001
+            with _cli_lock:
+                _cli_worker = None
+            if _start_shutdown("signal_cli_failed", 1):
+                logger.error("signal-cli control failed: stopping mesh", extra={
+                    "error_type": type(exc).__name__, "action": "signal_cli_start_failed"})
+            return
+
+
+def _backlog_rule(outage_ms: Any, drop_after_ms: Any) -> bool:
+    """Joi's rule for the inbound messages that waited on Signal's server: drop them all when its
+    outage reached the threshold, else deliver them all. Without valid values: deliver (as before)."""
+    def valid(v: Any) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    if valid(outage_ms) and valid(drop_after_ms):
+        return outage_ms >= drop_after_ms
+    logger.warning("Config push without the outage fields: waiting messages are delivered", extra={
+        "action": "backlog_rule_missing"})
+    return False
+
+
+def _check_signal_cli(rpc: JsonRpcStdioClient, cancelled: Any) -> str:
+    """The startup checks on a new signal-cli: "ok", "unlinked", "failed" or "cancelled".
+
+    signal-cli's error and exception texts are never logged: they can carry phone numbers.
+    """
+    logger.info("Testing signal-cli connection...")
+    try:
+        result = rpc.call("listAccounts", {}, timeout=10.0)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("signal-cli not responding", extra={"error_type": type(exc).__name__, "action": "health_check"})
+        return "failed"
+    if "error" in result:
+        err = result["error"]
+        logger.error("signal-cli health check failed", extra={
+            "code": err.get("code") if isinstance(err, dict) else None, "action": "health_check"})
+        return "failed"
+    accounts = result.get("result")
+    logger.info("signal-cli OK", extra={
+        "accounts_registered": len(accounts) if isinstance(accounts, list) else 0, "action": "health_check"})
+    if not _account_present(result, _account):  # Signal unlinked this device
+        return "unlinked"
+    if cancelled():
+        return "cancelled"
+
+    # Test Signal server connectivity
+    logger.info("Testing Signal server connection...")
+    try:
+        result = rpc.call("sendSyncRequest", {"account": _account}, timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Signal server test failed (continuing anyway)", extra={
+            "error_type": type(exc).__name__, "action": "server_check"})
+        return "ok"
+    if "error" in result:
+        err = result["error"]
+        if _account_missing_error(err):  # Signal unlinked this device
+            return "unlinked"
+        # Some errors are warnings, not fatal
+        if "not a primary device" in str(err).lower():
+            logger.info("Signal server OK (linked device)", extra={"action": "server_check"})
+        else:
+            logger.warning("Signal server test returned error", extra={
+                "code": err.get("code") if isinstance(err, dict) else None, "action": "server_check"})
+    else:
+        logger.info("Signal server OK (sync request successful)", extra={"action": "server_check"})
+    return "ok"
+
+
+def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> None:
+    """Worker: start signal-cli for Joi and run the startup checks; once ready, publish it, wait
+    BACKLOG_SETTLE_SECONDS for the backlog burst and push "up".
+
+    Ends early, with signal-cli closed gracefully and no "up", when shutdown begins or Joi goes
+    stale again (a newer pause). An unlink stops mesh with exit 78; any other failed start with
+    exit 1, so systemd starts mesh fresh.
+    """
+    global _rpc, _cli_state, _backlog_drop, _cli_started_at_ms, _missed, _missed_reported, _backlog_counts
+
+    def cancelled() -> bool:
+        return _shutting_down.is_set() or _cli_pauses != pauses
+
+    drop = _backlog_rule(outage_ms, drop_after_ms)
+    logger.info("Joi is alive: starting signal-cli", extra={
+        "outage_ms": outage_ms if isinstance(outage_ms, int) else None,
+        "backlog_drop_after_ms": drop_after_ms if isinstance(drop_after_ms, int) else None,
+        "drop_backlog": drop, "action": "signal_cli_bring_up",
+    })
+    rpc: Optional[JsonRpcStdioClient] = None
+    published = False
+    outcome = "failed"
+    try:
+        if cancelled():
+            outcome = "cancelled"
+        else:
+            rpc = _start_signal_cli()
+            outcome = "cancelled" if cancelled() else _check_signal_cli(rpc, cancelled)
+            if outcome == "ok" and cancelled():
+                outcome = "cancelled"
+        if outcome == "ok":
+            with _cli_lock:
+                _backlog_drop = drop
+                _cli_started_at_ms = _now_ms()
+                _missed, _missed_reported = {}, False
+                _backlog_counts = {"message": 0, "receipt": 0, "typing": 0, "other": 0}
+                _cli_state = "running"
+            with _rpc_lock:
+                _rpc = rpc
+            rpc, published = None, True  # whoever stops signal-cli from here closes _rpc
+            logger.info("signal-cli ready: receiving", extra={"drop_backlog": drop, "action": "signal_cli_ready"})
+            deadline = time.monotonic() + BACKLOG_SETTLE_SECONDS
+            while not cancelled():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                _shutting_down.wait(min(left, 0.1))
+            if not cancelled():
+                _report_up()
+    except BaseException as exc:  # noqa: BLE001 - signal-cli must still be closed; its text is never logged
+        outcome = "failed"
+        logger.error("signal-cli bring-up raised", extra={
+            "error_type": type(exc).__name__, "action": "signal_cli_start_failed"})
+    if outcome == "unlinked":
+        _stop_for_unlink("startup")
+    elif outcome == "failed" and _start_shutdown("signal_cli_failed", 1):
+        logger.error("signal-cli did not start: stopping mesh (systemd starts it fresh)", extra={
+            "action": "signal_cli_start_failed"})
+    if rpc is not None:
+        logger.info("Stopping signal-cli", extra={
+            "timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "outcome": outcome, "action": "signal_cli_stop"})
+        rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
+    if not published:
+        with _cli_lock:
+            _cli_state = "stopped"
+
+
+def _report_up() -> None:
+    """End of a bring-up: log what the backlog rule dropped (counts only), push "up"."""
+    global _joi_quiet_since_ms, _missed_reported
+    with _cli_lock:
+        missed = dict(_missed)
+        counts = dict(_backlog_counts)
+        drop = _backlog_drop
+        _missed_reported = True
+        quiet_since, _joi_quiet_since_ms = _joi_quiet_since_ms, None
+    if drop:
+        logger.warning("Joi was away too long: waiting inbound dropped", extra={
+            "messages": counts.get("message", 0), "receipts": counts.get("receipt", 0),
+            "typing": counts.get("typing", 0), "other": counts.get("other", 0),
+            "conversations": len(missed), "action": "backlog_dropped",
+        })
+    if _push_up_if_pending(quiet_since, missed):
+        logger.info("signal-cli up for Joi: up pushed", extra={
+            "missed_conversations": len(missed), "after_pause": quiet_since is not None, "action": "mesh_up"})
+
+
+def _stop_paused_signal_cli() -> None:
+    """Worker: Joi went stale, stop signal-cli gracefully (an in-flight send or health check ends first)."""
+    global _rpc, _cli_state
+    try:
+        with _rpc_lock:
+            rpc, _rpc = _rpc, None
+        if rpc is not None:
+            logger.info("Joi away: stopping signal-cli", extra={
+                "timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_pause"})
+            rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
+            logger.info("signal-cli paused until Joi's next config push", extra={"action": "signal_cli_paused"})
+    finally:
+        with _cli_lock:
+            _cli_state = "stopped"
+
+
+def _drop_if_backlog(raw: Dict[str, Any], policy: MeshPolicy) -> bool:
+    """The backlog rule of this signal-cli run: True when `raw` is dropped (counted, never handled).
+
+    Only while dropping (Joi's outage reached its threshold): every envelope that reached
+    Signal's server before signal-cli was ready (serverReceivedTimestamp), or, without that
+    timestamp, every one seen in the first BACKLOG_SETTLE_SECONDS after ready: messages,
+    receipts, typing and the rest. A message Joi would have got counts in `missed` under Joi's
+    conversation id (DM: the sender's transport id, group: the group id).
+    """
+    with _cli_lock:
+        drop, started_at = _backlog_drop, _cli_started_at_ms
+    if not drop:
+        return False
+    envelope = _as_dict(raw.get("envelope"))
+    server_ts = envelope.get("serverReceivedTimestamp")
+    if isinstance(server_ts, int) and not isinstance(server_ts, bool) and server_ts > 0:
+        if server_ts >= started_at:
+            return False
+    elif _now_ms() >= started_at + BACKLOG_SETTLE_SECONDS * 1000:
+        return False
+    conversation_id = None
+    if _as_dict(envelope.get("receiptMessage")):
+        kind = "receipt"
+    elif _as_dict(envelope.get("typingMessage")):
+        kind = "typing"
+    else:
+        payload = _normalize_signal_message(raw, bot_account=_account, bot_uuid=_account_uuid)
+        if payload is not None and policy.knows_conversation(payload):
+            kind, conversation_id = "message", payload["conversation"]["id"]
+        else:
+            kind = "other"  # not for Joi anyway (unknown sender, sync, undecryptable, ...)
+    with _cli_lock:
+        _backlog_counts[kind] = _backlog_counts.get(kind, 0) + 1
+        late = _missed_reported
+        if conversation_id is not None and not late:
+            _missed[conversation_id] = _missed.get(conversation_id, 0) + 1
+    if late:
+        logger.warning("Waiting inbound dropped after up (not in missed)", extra={
+            "kind": kind, "action": "backlog_dropped_after_up"})
+    return True
 
 
 def _start_shutdown(reason: str, exit_code: int, signum: Optional[int] = None) -> bool:
@@ -649,11 +958,13 @@ def _graceful_shutdown(signum: Optional[int] = None) -> None:
 
     Inbound keeps flowing meanwhile: the receive loop runs until _exit_now, then main() closes
     signal-cli gracefully. _exit_now is set even if a step fails, so mesh never hangs here.
-    After an unlink no send can succeed and none is started (see _send_queued_item), so the
-    queue is reported unsent at once instead of waiting out the flush.
+    After an unlink no send can succeed and none is started (see _send_queued_item), and after a
+    failed signal-cli start there is no signal-cli at all, so the queue is reported unsent at once
+    instead of waiting out the flush.
     """
     try:
-        flush_seconds = 0 if _shutdown_reason == "signal_unlinked" else SHUTDOWN_FLUSH_SECONDS
+        nothing_can_send = _shutdown_reason == "signal_unlinked" or (_shutdown_reason == "signal_cli_failed" and _rpc is None)
+        flush_seconds = 0 if nothing_can_send else SHUTDOWN_FLUSH_SECONDS
         logger.warning("Shutdown requested: refusing new outbound, flushing the queue", extra={
             "signal": signum,
             "reason": _shutdown_reason,
@@ -744,8 +1055,8 @@ def _restart_signal_cli() -> bool:
         # Wait before restart
         time.sleep(RESTART_COOLDOWN_SECONDS)
 
-        if _shutting_down.is_set():  # shutdown began during the cooldown: never start a new signal-cli
-            logger.warning("Shutting down - signal-cli not restarted", extra={"action": "restart_skipped"})
+        if _shutting_down.is_set() or _cli_state != "running" or _cli_want is None:  # shutdown or a pause began during the cooldown
+            logger.warning("Shutting down or paused - signal-cli not restarted", extra={"action": "restart_skipped"})
             return False
 
         try:
@@ -810,7 +1121,8 @@ def _watchdog_loop():
                     _joi_missed_checks = 0
 
             with _rpc_lock:
-                if not _rpc:
+                # Not started yet, starting, or paused (or pausing) while Joi is away: leave signal-cli alone
+                if not _rpc or _cli_state != "running" or _cli_want is None:
                     continue
 
                 # Check if process is alive
@@ -984,6 +1296,7 @@ def health():
         "signal_cli": {
             "status": signal_status,
             "pid": signal_pid,
+            "state": _cli_state,
             "restart_count": _rpc_restart_count,
         }
     })
@@ -1029,12 +1342,17 @@ def config_sync():
     HMAC authentication is required (verified by before_request middleware).
     """
     data = request.get_json()
-    if not data:
+    if not data or not isinstance(data, dict):
         return jsonify({"status": "error", "error": "invalid_json"}), 400
 
     # Validate required fields
     if "identity" not in data:
         return jsonify({"status": "error", "error": "missing_identity"}), 400
+
+    # Next to the config like the bootstrap fields, never part of it or its hash: Joi's outage so
+    # far and its threshold, for the backlog rule when this push starts signal-cli
+    outage_ms = data.pop("outage_ms", None)
+    drop_after_ms = data.pop("backlog_drop_after_ms", None)
 
     # Apply config and get hash (and optional challenge response for bootstrap confirmation)
     try:
@@ -1044,7 +1362,7 @@ def config_sync():
         return jsonify({"status": "error", "error": "apply_failed"}), 500
 
     logger.info("Config sync applied", extra={"config_hash": config_hash[:16]})
-    _push_up_if_pending()
+    _request_signal_cli(outage_ms, drop_after_ms)  # Joi is alive: signal-cli runs (started in the background)
 
     response_data: Dict[str, Any] = {
         "config_hash": config_hash,
@@ -1852,7 +2170,7 @@ def run_http_server(port: int, host: str = "0.0.0.0"):
 
 
 def main() -> None:
-    global _rpc, _account, _account_uuid, _signal_cli_bin, _signal_cli_config_dir, _status_notifier
+    global _account, _account_uuid, _signal_cli_bin, _signal_cli_config_dir, _status_notifier
 
     settings = load_settings()
     _account = os.getenv("SIGNAL_ACCOUNT", "")
@@ -1884,62 +2202,21 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _begin_shutdown)
     signal.signal(signal.SIGINT, _begin_shutdown)
 
-    # Start signal-cli subprocess
-    _rpc = _start_signal_cli()
+    log_level = os.getenv("LOG_LEVEL", "INFO")
+    logger.info("Signal worker started", extra={"log_level": log_level, "action": "startup"})
+    # signal-cli is not started here: until Joi's config push senders' phones show "not delivered"
+    logger.info("Waiting for config push from Joi (denying all messages; signal-cli starts after it)")
+    if _is_hmac_available():
+        logger.info("HMAC authentication enabled")
+    else:
+        logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
 
-    # From here a startup failure (SystemExit included) must not leave signal-cli to systemd:
-    # with KillMode=mixed whatever is left when this process exits gets SIGKILL at once
+    # Short polls so the loop sees _exit_now quickly; notifications are still returned as they arrive
+    poll_seconds = min(notification_wait_seconds, EXIT_CHECK_SECONDS)
+    # From here the finally below closes signal-cli if one runs: Joi's push may start it as soon as
+    # HTTP is up, and with KillMode=mixed whatever is left when this process exits gets SIGKILL at once
     try:
-        # Startup health check - verify signal-cli is responding
-        logger.info("Testing signal-cli connection...")
-        # signal-cli's error and exception texts are never logged: they can carry phone numbers
-        try:
-            result = _rpc.call("listAccounts", {}, timeout=10.0)
-            if "error" in result:
-                err = result["error"]
-                code = err.get("code") if isinstance(err, dict) else None
-                raise SystemExit(f"signal-cli health check failed: code {code}")
-            accounts = result.get("result")
-            logger.info("signal-cli OK", extra={
-                "accounts_registered": len(accounts) if isinstance(accounts, list) else 0, "action": "health_check"})
-            if not _account_present(result, _account):  # Signal unlinked this device
-                _stop_for_unlink("startup")
-                raise SystemExit(UNLINKED_EXIT_CODE)
-        except Exception as e:
-            if "SystemExit" in type(e).__name__:
-                raise
-            raise SystemExit(f"signal-cli not responding: {type(e).__name__}")
-
-        # Test Signal server connectivity
-        logger.info("Testing Signal server connection...")
-        try:
-            result = _rpc.call("sendSyncRequest", {"account": _account}, timeout=30.0)
-            if "error" in result:
-                err = result["error"]
-                if _account_missing_error(err):  # Signal unlinked this device
-                    _stop_for_unlink("startup")
-                    raise SystemExit(UNLINKED_EXIT_CODE)
-                # Some errors are warnings, not fatal
-                if "not a primary device" in str(err).lower():
-                    logger.info("Signal server OK (linked device)", extra={"action": "server_check"})
-                else:
-                    logger.warning("Signal server test returned error", extra={
-                        "code": err.get("code") if isinstance(err, dict) else None, "action": "server_check"})
-            else:
-                logger.info("Signal server OK (sync request successful)", extra={"action": "server_check"})
-        except Exception as e:
-            logger.warning("Signal server test failed (continuing anyway)", extra={
-                "error_type": type(e).__name__, "action": "server_check"})
-
-        log_level = os.getenv("LOG_LEVEL", "INFO")
-        logger.info("Signal worker started", extra={"log_level": log_level, "action": "startup"})
-        logger.info("Waiting for config push from Joi (denying all messages)")
-        if _is_hmac_available():
-            logger.info("HMAC authentication enabled")
-        else:
-            logger.warning("HMAC authentication DISABLED - set MESH_HMAC_SECRET")
-
-        # Start the status notifier (state pushes to Joi); "up" is pushed by config_sync()
+        # Start the status notifier (state pushes to Joi); "up" is pushed by the signal-cli bring-up
         _status_notifier = StatusNotifier(post_fn=post_to_joi, joi_alive=_joi_alive)
         _status_notifier.start()
 
@@ -1950,32 +2227,27 @@ def main() -> None:
             is_ready=lambda: _rpc_healthy and _rpc is not None,
         )
 
-        # Start HTTP server in background thread
+        # Start watchdog thread to monitor Joi contact and signal-cli health
+        watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
+        watchdog_thread.start()
+
+        # Start HTTP server in background thread (last: Joi's config push starts signal-cli)
         http_thread = threading.Thread(target=run_http_server, args=(http_port, settings.bind_host), daemon=True)
         http_thread.start()
 
-        # Start watchdog thread to monitor signal-cli health
-        watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
-        watchdog_thread.start()
-    except BaseException:
-        if _rpc is not None:
-            logger.error("Startup failed, stopping signal-cli", extra={
-                "timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
-            _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
-        raise
-
-    # Short polls so the loop sees _exit_now quickly; notifications are still returned as they arrive
-    poll_seconds = min(notification_wait_seconds, EXIT_CHECK_SECONDS)
-    try:
         while not _exit_now.is_set():  # keeps receiving and forwarding during a shutdown flush
             try:
+                rpc = _rpc
+                if rpc is None:  # signal-cli not started yet, or paused while Joi is away
+                    _exit_now.wait(CLI_WAIT_SECONDS)
+                    continue
                 # Check if RPC is healthy before polling
-                if not _rpc_healthy or _rpc is None:
+                if not _rpc_healthy:
                     logger.warning("RPC unhealthy, waiting for watchdog to restart...")
                     _exit_now.wait(5)
                     continue
 
-                notification = _rpc.pop_notification(timeout=poll_seconds)
+                notification = rpc.pop_notification(timeout=poll_seconds)
                 if notification is None:
                     continue
 
@@ -1984,6 +2256,10 @@ def main() -> None:
                 if messages:
                     logger.debug("Received raw messages from Signal", extra={"count": len(messages)})
                 for msg in messages:
+                    # After a long outage everything that waited on Signal's server is dropped first
+                    if _drop_if_backlog(msg, policy):
+                        continue
+
                     # Check for delivery/read receipts first
                     if _handle_receipt_message(msg):
                         continue  # Receipt handled, no further processing needed
@@ -2128,10 +2404,19 @@ def main() -> None:
             if abandoned > 0:
                 logger.error("Inbound messages not yet handed to Joi are lost at exit", extra={
                     "inbound_abandoned": abandoned, "action": "inbound_abandoned_at_exit"})
-        logger.info("Stopping signal-cli", extra={"timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
-        _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
-        logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
-    if _exit_code:  # UNLINKED_EXIT_CODE after an unlink: systemd does not restart mesh
+        # A bring-up or pause in progress finishes first (none starts once shutdown has begun, and
+        # it closes the signal-cli it has not published): then a running signal-cli is closed once
+        with _cli_lock:
+            worker = _cli_worker
+        if worker is not None:
+            worker.join()
+        if _rpc is not None:
+            logger.info("Stopping signal-cli", extra={"timeout_seconds": SIGNAL_CLI_STOP_SECONDS, "action": "signal_cli_stop"})
+            _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
+            logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
+    # Always the stored code: 78 after an unlink (systemd does not restart mesh), 1 after a failed
+    # signal-cli start (systemd starts mesh fresh), 0 for a normal stop
+    if _exit_code:
         raise SystemExit(_exit_code)
 
 
