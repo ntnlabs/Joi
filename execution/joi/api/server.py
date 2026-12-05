@@ -568,6 +568,10 @@ class ConfigPushClient:
             if current_secret:
                 config["bootstrap_hmac_key"] = current_secret.hex()
             config["bootstrap_challenge"] = bootstrap_challenge
+            # Also next to the config, never part of its hash (mesh pops them first): when this push
+            # starts signal-cli, mesh drops the waiting inbound messages if the outage reached the threshold
+            config["outage_ms"] = current_outage_ms()
+            config["backlog_drop_after_ms"] = BACKLOG_DROP_AFTER_MS
 
             body = json.dumps(config).encode("utf-8")
 
@@ -1403,6 +1407,10 @@ MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
 # In-sync keep-alives in a row (~152 s) that end a stopped/signal_unlinked outage whose "up" was
 # lost. Mesh's graceful stop ends within 60 s (TimeoutStopSec), so this many cannot all fall in it.
 MESH_BACK_WITHOUT_UP_CHECKS = 4
+# Sent with every config push: an outage this long or longer makes mesh drop every inbound message
+# that waited on Signal's server while signal-cli was stopped (shorter: all are delivered). The same
+# 15-minute short-outage threshold as RESEND_LABEL_AFTER_MINUTES.
+BACKLOG_DROP_AFTER_MS = 15 * 60 * 1000
 _DOWNTIME_SEVERITY = ("clean", "reboot", "crash", "tamper")  # merged gaps keep the most severe
 TAMPER_DOWNTIME_MARGIN_MS = 60_000  # a tamper alert this long before the last-alive time still counts
 _PROC_STAT = "/proc/stat"

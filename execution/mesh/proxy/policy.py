@@ -121,6 +121,22 @@ class MeshPolicy:
 
             return PolicyDecision(True, "ok")
 
+    def knows_conversation(self, payload: Dict[str, Any]) -> bool:
+        """Would evaluate_inbound let this sender and conversation in (a group non-participant too,
+        as store_only)? Identity only: no content, time window or rate limit check, and no rate
+        budget is used. For counting dropped messages per conversation."""
+        with self._lock:
+            sender = self._sender_transport_id(payload)
+            conversation = payload.get("conversation", {})
+            if not sender or not isinstance(conversation, dict):
+                return False
+            convo_id = conversation.get("id")
+            if not isinstance(convo_id, str) or not convo_id:
+                return False
+            if conversation.get("type") == "group":
+                return convo_id in self.group_participants
+            return conversation.get("type") == "direct" and sender in self.allowed_senders
+
     def get_group_names(self, group_id: str) -> Optional[List[str]]:
         """Get the names Joi responds to in a specific group."""
         return self.group_names.get(group_id)
