@@ -1393,7 +1393,7 @@ def _check_code_update() -> bool:
 
 # --- Mesh online/offline, and why Joi herself was down ---
 # State lives in the store (system_state), so it survives a Joi restart; an empty value means unset:
-#   mesh_offline_since (ms) + mesh_offline_reason (stopped | signal_unlinked | unreachable)
+#   mesh_offline_since (ms) + mesh_offline_reason (stopped | signal_unlinked | clock_skew | unreachable)
 #   + mesh_offline_stop_at (ms, the latest stop mesh announced: the keep-alive's in-sync count token)
 #   joi_last_alive_at (ms, keep-alive), joi_clean_stop_at (ms, shutdown), pending_back_online (JSON)
 # Offline on mesh's shutting_down push or after 2 missed keep-alives. Online on mesh's "up", or on a
@@ -1404,9 +1404,13 @@ _keepalive_stop = threading.Event()
 _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
-# In-sync keep-alives in a row (~152 s) that end a stopped/signal_unlinked outage whose "up" was
+# In-sync keep-alives in a row (~152 s) that end a stopped/signal_unlinked/clock_skew outage whose "up" was
 # lost. Mesh's graceful stop ends within 60 s (TimeoutStopSec), so this many cannot all fall in it.
 MESH_BACK_WITHOUT_UP_CHECKS = 4
+# Reasons mesh announces that stay until it is online again, the stronger first: a later stop or
+# "unreachable" never hides them (mesh stopped itself for good and needs a person)
+_MESH_STICKY_REASONS = ("signal_unlinked", "clock_skew")
+_MESH_ANNOUNCED_REASONS = ("stopped",) + _MESH_STICKY_REASONS
 # Sent with every config push: an outage this long or longer makes mesh drop every inbound message
 # that waited on Signal's server while signal-cli was stopped (shorter: all are delivered). The same
 # 15-minute short-outage threshold as RESEND_LABEL_AFTER_MINUTES.
@@ -1445,22 +1449,22 @@ def _mesh_offline_state() -> Tuple[Optional[int], Optional[str], Optional[int]]:
 
 
 def _set_mesh_offline(reason: str) -> None:
-    """Mesh went offline: stopped / signal_unlinked (its shutting_down push) or unreachable.
+    """Mesh went offline: stopped / signal_unlinked / clock_skew (its shutting_down push) or unreachable.
 
     Keeps the earliest since. Every stop mesh announces gets a new stop token (a new graceful
     stop: the keep-alive's in-sync count starts again). The reason is mesh's latest, but
-    signal_unlinked stays until mesh is online. "unreachable" never replaces mesh's own reason:
-    a stopped mesh also misses keep-alives.
+    signal_unlinked, then clock_skew, stays until mesh is online. "unreachable" never replaces
+    mesh's own reason: a stopped mesh also misses keep-alives.
     """
     announced = reason != "unreachable"
     with _mesh_state_lock:
         since, previous, token = _mesh_offline_state()
         if announced:
-            new_reason = "signal_unlinked" if "signal_unlinked" in (reason, previous) else reason
+            new_reason = next((r for r in _MESH_STICKY_REASONS if r in (reason, previous)), reason)
             token = max(_now_ms(), (token or 0) + 1)  # strictly newer than the last one
             memory.set_state("mesh_offline_stop_at", str(token))
         else:
-            new_reason = previous if previous in ("stopped", "signal_unlinked") else reason
+            new_reason = previous if previous in _MESH_ANNOUNCED_REASONS else reason
         changed = since is None or new_reason != previous
         if new_reason != previous:
             memory.set_state("mesh_offline_reason", new_reason)  # before since: since alone decides offline
@@ -1478,13 +1482,16 @@ def _set_mesh_offline(reason: str) -> None:
     if reason == "signal_unlinked":
         logger.error("Mesh stopped: Signal unlinked its device, re-link it from Joi's phone",
                      extra={"offline_since": since, "action": "mesh_signal_unlinked"})
+    elif reason == "clock_skew":
+        logger.error("Mesh stopped: its clock is off by more than 5 minutes, fix its NTP and start it",
+                     extra={"offline_since": since, "action": "mesh_clock_skew"})
 
 
 def _set_mesh_online(source: str, now_ms: Optional[int] = None,
                      in_sync_stop: Optional[int] = None) -> Optional[int]:
     """Mesh is back: source "up", or "keepalive".
 
-    A keep-alive ends an "unreachable" outage at once. It ends a stopped/signal_unlinked outage
+    A keep-alive ends an "unreachable" outage at once. It ends a stopped/signal_unlinked/clock_skew outage
     only when in_sync_stop is the current stop token: the keep-alive saw mesh in sync on
     MESH_BACK_WITHOUT_UP_CHECKS checks in a row, all made after mesh's latest stop announcement
     (mesh's "up" was lost). Returns how long mesh was offline in ms, or None when it was not
@@ -1612,7 +1619,7 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
             _mark_alive(stop)
             # Read before the ping: only pings sent after Joi knew of the latest stop count
             _, why, token = _mesh_offline_state()
-            stop_token = token if why in ("stopped", "signal_unlinked") else None
+            stop_token = token if why in _MESH_ANNOUNCED_REASONS else None
         except Exception as exc:
             logger.error("Keep-alive: Joi's own state not written or read", extra={
                 "error_type": type(exc).__name__, "action": "joi_alive_write_failed",
@@ -1898,7 +1905,8 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
         unsent = payload.get("unsent")
         if not isinstance(unsent, list):
             return 400, {"status": "error", "error": "invalid_unsent"}
-        _set_mesh_offline("signal_unlinked" if payload.get("reason") == "signal_unlinked" else "stopped")
+        reason = payload.get("reason")
+        _set_mesh_offline(reason if reason in _MESH_STICKY_REASONS else "stopped")
         dropped = kept = unknown = 0
         for message_id in unsent:
             if not isinstance(message_id, str) or not message_id:

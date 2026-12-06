@@ -112,7 +112,14 @@ class MeshPolicy:
             if not isinstance(timestamp, int):
                 return PolicyDecision(False, "invalid_timestamp")
             now_ms = int(time.time() * 1000)
-            if abs(now_ms - timestamp) > self.max_timestamp_skew_ms:
+            # The sender's clock against Signal's server receive time of this message: both are
+            # taken when it was sent, so how long it waited does not matter (mesh's backlog rule
+            # decides that). Without the server time: against now, as before.
+            metadata = payload.get("metadata")
+            server_ms = metadata.get("server_received_at") if isinstance(metadata, dict) else None
+            if not isinstance(server_ms, int) or isinstance(server_ms, bool) or server_ms <= 0:
+                server_ms = now_ms
+            if abs(server_ms - timestamp) > self.max_timestamp_skew_ms:
                 return PolicyDecision(False, "timestamp_out_of_window")
 
             limit_result = self.rate_limiter.check_and_add(f"inbound:{sender}", now_ms=now_ms)
