@@ -217,6 +217,17 @@ signal-cli --config /var/lib/signal-cli jsonRpc --receive-mode=on-connection
 # Should print JSON-RPC responses
 ```
 
+### Mesh Clock
+
+Mesh compares its clock with Signal's time of delivering each message to it. If two messages in a
+row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
+(CRITICAL), tells Joi (reason `clock_skew`) and stops with exit code 78, so systemd does not
+restart it. Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker`.
+
+A sender's clock is checked against Signal's receive time of that message: more than 5 minutes
+apart (`max_timestamp_skew_ms`) and the message is dropped as `timestamp_out_of_window`. How long
+a message waited on Signal's server never counts as a clock problem.
+
 ### UntrustedIdentityException
 
 When a contact's safety number changes (new device, reinstall), Signal requires trust verification. The worker logs:

@@ -545,10 +545,20 @@ _shutdown_started = threading.Lock()  # taken once (never released): one shutdow
 # Signal unlinked this device: same exit code as Joi's tamper stop; the unit's
 # RestartPreventExitStatus=78 keeps mesh stopped until someone re-links and starts it
 UNLINKED_EXIT_CODE = 78
-# Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", or "signal_cli_failed"
-# (signal-cli did not start after Joi's push; Joi treats it as a stop)
+# Mesh's own clock against Signal's time of delivering an envelope to this device: this many in a
+# row further off than MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good (exit 78, like the unlink). Mesh
+# runs in a controlled environment: a wrong clock is a fault, never something to work around.
+MESH_CLOCK_SKEW_LIMIT_MS = 5 * 60 * 1000
+MESH_CLOCK_SKEW_STRIKES = 2
+CLOCK_SKEW_EXIT_CODE = UNLINKED_EXIT_CODE
+CLOCK_SKEW_FLUSH_SECONDS = 1  # after a send in progress has finished, the sender records it in this time
+_clock_strikes = 0  # envelopes off in a row (receive loop only)
+# Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", "clock_skew", or
+# "signal_cli_failed" (signal-cli did not start after Joi's push; Joi treats it as a stop)
 _shutdown_reason = "stop"
-_exit_code = 0  # main() exits with this once the shutdown is done (78 after an unlink, 1 after a failed start)
+_exit_code = 0  # main() exits with this once the shutdown is done (78 after an unlink or a wrong clock, 1 after a failed start)
+# No send can work, or may be made, after these: queued messages stay unsent and are reported at once
+_NO_SEND_REASONS = ("signal_unlinked", "clock_skew")
 _outbound_accept_lock = threading.Lock()  # the outbound route queues under it; the flush waits for it
 MAX_OUTBOUND_MESSAGE_ID_LENGTH = 128
 MAX_RECEIPT_TIMESTAMPS = 100  # timestamps handled per receipt; the rest are ignored
@@ -611,15 +621,19 @@ def _notify_outbound_state(item: Dict[str, Any], state: str, extra: Dict[str, An
 def _flush_for_stale_joi() -> None:
     """Joi went stale: forget everything queued for it and pause signal-cli (senders' phones then
     show "not delivered"); Joi's next config push starts it again, then "up" follows."""
-    global _outbound_epoch, _up_pending, _joi_quiet_since_ms
+    global _outbound_epoch, _up_pending, _joi_quiet_since_ms, _cli_want, _cli_pauses
+    with _cli_lock:
+        # The pause first, in one step with the values "up" carries: a bring-up about to push "up"
+        # sees the pause under this lock and pushes nothing (its run's missed would be stale)
+        _cli_want = None
+        _cli_pauses += 1
+        _joi_quiet_since_ms = int(_last_joi_contact * 1000) if _last_joi_contact > 0 else None
+        _outbound_epoch = uuid.uuid4().hex
+        with _up_pending_lock:
+            _up_pending = True
+        _wake_cli_worker_locked()  # signal-cli stops gracefully in the worker
     dropped_pushes = _status_notifier.clear() if _status_notifier is not None else 0
     dropped_messages = _outbound_queue.clear()
-    _outbound_epoch = uuid.uuid4().hex
-    with _up_pending_lock:
-        _up_pending = True
-    with _cli_lock:
-        _joi_quiet_since_ms = int(_last_joi_contact * 1000) if _last_joi_contact > 0 else None
-    _pause_signal_cli()
     logger.warning("Joi stale: flushed notifier and outbound queue, pausing signal-cli", extra={
         "dropped_pushes": dropped_pushes,
         "dropped_messages": len(dropped_messages),
@@ -659,15 +673,6 @@ def _request_signal_cli(outage_ms: Any, drop_after_ms: Any) -> None:
             return
         if _cli_want is None:
             _cli_want = (outage_ms, drop_after_ms)
-        _wake_cli_worker_locked()
-
-
-def _pause_signal_cli() -> None:
-    """Joi went stale: signal-cli stops gracefully (in the worker) until Joi's next config push."""
-    global _cli_want, _cli_pauses
-    with _cli_lock:
-        _cli_want = None
-        _cli_pauses += 1
         _wake_cli_worker_locked()
 
 
@@ -782,6 +787,7 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
     exit 1, so systemd starts mesh fresh.
     """
     global _rpc, _cli_state, _backlog_drop, _cli_started_at_ms, _missed, _missed_reported, _backlog_counts
+    global _clock_strikes
 
     def cancelled() -> bool:
         return _shutting_down.is_set() or _cli_pauses != pauses
@@ -809,6 +815,7 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
                 _cli_started_at_ms = _now_ms()
                 _missed, _missed_reported = {}, False
                 _backlog_counts = {"message": 0, "receipt": 0, "typing": 0, "other": 0}
+                _clock_strikes = 0
                 _cli_state = "running"
             with _rpc_lock:
                 _rpc = rpc
@@ -821,7 +828,7 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
                     break
                 _shutting_down.wait(min(left, 0.1))
             if not cancelled():
-                _report_up()
+                _report_up(pauses)
     except BaseException as exc:  # noqa: BLE001 - signal-cli must still be closed; its text is never logged
         outcome = "failed"
         logger.error("signal-cli bring-up raised", extra={
@@ -840,22 +847,30 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
             _cli_state = "stopped"
 
 
-def _report_up() -> None:
-    """End of a bring-up: log what the backlog rule dropped (counts only), push "up"."""
+def _report_up(pauses: int) -> None:
+    """End of a bring-up: push "up", log what the backlog rule dropped (counts only).
+
+    Nothing is pushed when Joi went stale since this bring-up began (`pauses` changed): the
+    staleness flush and this check are one step each under _cli_lock, so a stale "up" with this
+    run's missed never goes out and never uses up the next bring-up's "up".
+    """
     global _joi_quiet_since_ms, _missed_reported
     with _cli_lock:
+        if _cli_pauses != pauses:
+            return
         missed = dict(_missed)
         counts = dict(_backlog_counts)
         drop = _backlog_drop
         _missed_reported = True
         quiet_since, _joi_quiet_since_ms = _joi_quiet_since_ms, None
+        pushed = _push_up_if_pending(quiet_since, missed)
     if drop:
         logger.warning("Joi was away too long: waiting inbound dropped", extra={
             "messages": counts.get("message", 0), "receipts": counts.get("receipt", 0),
             "typing": counts.get("typing", 0), "other": counts.get("other", 0),
             "conversations": len(missed), "action": "backlog_dropped",
         })
-    if _push_up_if_pending(quiet_since, missed):
+    if pushed:
         logger.info("signal-cli up for Joi: up pushed", extra={
             "missed_conversations": len(missed), "after_pause": quiet_since is not None, "action": "mesh_up"})
 
@@ -918,6 +933,52 @@ def _drop_if_backlog(raw: Dict[str, Any], policy: MeshPolicy) -> bool:
     return True
 
 
+def _positive_ms(value: Any) -> Optional[int]:
+    """An epoch-ms timestamp from signal-cli's envelope, or None when missing or 0 (unknown)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _check_mesh_clock(raw: Dict[str, Any]) -> None:
+    """Mesh's own clock against Signal's time of delivering this envelope to this device
+    (serverDeliveredTimestamp). MESH_CLOCK_SKEW_STRIKES envelopes in a row further off than
+    MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good; any envelope within it resets the count, and one
+    without a delivery time neither counts nor resets.
+
+    The start burst (the first BACKLOG_SETTLE_SECONDS after signal-cli was ready) is not judged:
+    there signal-cli re-emits the cached envelopes it retries at every start, with their original,
+    old delivery time.
+    """
+    global _clock_strikes
+    delivered = _positive_ms(_as_dict(raw.get("envelope")).get("serverDeliveredTimestamp"))
+    if delivered is None:
+        return
+    now = _now_ms()
+    with _cli_lock:
+        started_at = _cli_started_at_ms
+    if now < started_at + BACKLOG_SETTLE_SECONDS * 1000:
+        return
+    offset_ms = now - delivered
+    if abs(offset_ms) <= MESH_CLOCK_SKEW_LIMIT_MS:
+        _clock_strikes = 0
+        return
+    _clock_strikes += 1
+    if _clock_strikes < MESH_CLOCK_SKEW_STRIKES:
+        logger.warning("Mesh clock looks off against Signal's delivery time", extra={
+            "offset_seconds": offset_ms // 1000, "envelopes": _clock_strikes, "action": "clock_skew_suspect"})
+        return
+    _stop_for_clock_skew(offset_ms)
+
+
+def _stop_for_clock_skew(offset_ms: int) -> None:
+    """Mesh's clock is wrong: one CRITICAL line, no more sends, graceful stop with reason
+    clock_skew and exit 78 (stays stopped until someone fixes the clock and starts it). Does nothing
+    when a shutdown is already under way."""
+    if not _start_shutdown("clock_skew", CLOCK_SKEW_EXIT_CODE):
+        return
+    logger.critical("Mesh clock is off by more than 5 minutes; check NTP", extra={
+        "offset_seconds": offset_ms // 1000, "envelopes": _clock_strikes, "action": "clock_skew"})
+
+
 def _start_shutdown(reason: str, exit_code: int, signum: Optional[int] = None) -> bool:
     """Start this process's one graceful shutdown: refuse new outbound, start the shutdown thread.
 
@@ -958,13 +1019,20 @@ def _graceful_shutdown(signum: Optional[int] = None) -> None:
 
     Inbound keeps flowing meanwhile: the receive loop runs until _exit_now, then main() closes
     signal-cli gracefully. _exit_now is set even if a step fails, so mesh never hangs here.
-    After an unlink no send can succeed and none is started (see _send_queued_item), and after a
+    After an unlink or a wrong mesh clock no send is started (see _send_queued_item), and after a
     failed signal-cli start there is no signal-cli at all, so the queue is reported unsent at once
     instead of waiting out the flush.
     """
     try:
-        nothing_can_send = _shutdown_reason == "signal_unlinked" or (_shutdown_reason == "signal_cli_failed" and _rpc is None)
+        nothing_can_send = _shutdown_reason in _NO_SEND_REASONS or (_shutdown_reason == "signal_cli_failed" and _rpc is None)
         flush_seconds = 0 if nothing_can_send else SHUTDOWN_FLUSH_SECONDS
+        if _shutdown_reason == "clock_skew":
+            # Found by the receive loop: a send may be inside signal-cli right now. It finishes first
+            # (no new one starts), and the short wait lets the sender record it, so it is never
+            # reported unsent after it went out.
+            with _rpc_lock:
+                pass
+            flush_seconds = CLOCK_SKEW_FLUSH_SECONDS
         logger.warning("Shutdown requested: refusing new outbound, flushing the queue", extra={
             "signal": signum,
             "reason": _shutdown_reason,
@@ -1521,8 +1589,8 @@ def _send_queued_item(item: Dict[str, Any]) -> Tuple[str, Optional[int], str]:
 
     # Send via signal-cli
     with _rpc_lock:
-        if _shutdown_reason == "signal_unlinked":  # no send can work any more: it stays unsent
-            return ("transient", None, "signal_unlinked")
+        if _shutdown_reason in _NO_SEND_REASONS:  # unlinked or a wrong clock: it stays unsent
+            return ("transient", None, _shutdown_reason)
         if _config_state.is_kill_switch_active():
             logger.warning("Kill switch active - not sending queued message", extra={
                 "message_id": message_id, "action": "message_blocked", "reason": "kill_switch",
@@ -2044,6 +2112,7 @@ def _normalize_signal_message(raw: Dict[str, Any], bot_account: str = "", bot_uu
     timestamp = envelope.get("timestamp")
     if not isinstance(timestamp, int):
         timestamp = int(time.time() * 1000)
+    server_received_at = _positive_ms(envelope.get("serverReceivedTimestamp"))
 
     message_id = envelope.get("serverGuid")
     if not isinstance(message_id, str) or not message_id:
@@ -2091,6 +2160,8 @@ def _normalize_signal_message(raw: Dict[str, Any], bot_account: str = "", bot_uu
         },
         "metadata": {
             "mesh_received_at": int(time.time() * 1000),
+            # Signal's server receive time: the policy checks the sender's clock against it
+            "server_received_at": server_received_at,
             "original_format": content_type,
         },
         "timestamp": timestamp,
@@ -2256,6 +2327,8 @@ def main() -> None:
                 if messages:
                     logger.debug("Received raw messages from Signal", extra={"count": len(messages)})
                 for msg in messages:
+                    _check_mesh_clock(msg)  # a wrong mesh clock stops mesh (two envelopes in a row)
+
                     # After a long outage everything that waited on Signal's server is dropped first
                     if _drop_if_backlog(msg, policy):
                         continue
