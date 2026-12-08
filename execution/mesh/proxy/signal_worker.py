@@ -938,6 +938,26 @@ def _positive_ms(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _carries_attachments(envelope: Dict[str, Any]) -> bool:
+    """True when the envelope's message has anything signal-cli downloads before handing it over:
+    attachments, a sticker, link preview images, quoted attachment thumbnails or contact avatars
+    (all attachments in Signal's protocol). Looks at a plain or edited message and a synced sent
+    message (signal-cli puts its message fields directly on sentMessage) or synced edit."""
+    sent = _as_dict(_as_dict(envelope.get("syncMessage")).get("sentMessage"))
+    messages = [
+        _as_dict(envelope.get("dataMessage")),
+        _as_dict(_as_dict(envelope.get("editMessage")).get("dataMessage")),
+        sent,
+        _as_dict(_as_dict(sent.get("editMessage")).get("dataMessage")),
+    ]
+    for msg in messages:
+        if any(msg.get(key) for key in ("attachments", "sticker", "previews", "contacts")):
+            return True
+        if _as_dict(msg.get("quote")).get("attachments"):
+            return True
+    return False
+
+
 def _check_mesh_clock(raw: Dict[str, Any]) -> None:
     """Mesh's own clock against Signal's time of delivering this envelope to this device
     (serverDeliveredTimestamp). MESH_CLOCK_SKEW_STRIKES envelopes in a row further off than
@@ -946,11 +966,14 @@ def _check_mesh_clock(raw: Dict[str, Any]) -> None:
 
     The start burst (the first BACKLOG_SETTLE_SECONDS after signal-cli was ready) is not judged:
     there signal-cli re-emits the cached envelopes it retries at every start, with their original,
-    old delivery time.
+    old delivery time. Nor is an envelope that carries attachments: signal-cli downloads them
+    before handing it over, which can take minutes on a slow link. Receipts, typing and messages
+    without attachments are the clock probes.
     """
     global _clock_strikes
-    delivered = _positive_ms(_as_dict(raw.get("envelope")).get("serverDeliveredTimestamp"))
-    if delivered is None:
+    envelope = _as_dict(raw.get("envelope"))
+    delivered = _positive_ms(envelope.get("serverDeliveredTimestamp"))
+    if delivered is None or _carries_attachments(envelope):
         return
     now = _now_ms()
     with _cli_lock:
