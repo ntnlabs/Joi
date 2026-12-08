@@ -219,8 +219,9 @@ signal-cli --config /var/lib/signal-cli jsonRpc --receive-mode=on-connection
 
 ### Mesh Clock
 
-Mesh compares its clock with Signal's time of delivering each message to it. If two messages in a
-row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
+Mesh compares its clock with Signal's time of delivering each receipt, typing indicator and message
+without attachments to it (attachments are downloaded first, which can take minutes, and the first
+4 s after signal-cli starts are skipped). If two in a row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
 (CRITICAL), tells Joi (reason `clock_skew`) and stops with exit code 78, so systemd does not
 restart it. Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker`.
 
