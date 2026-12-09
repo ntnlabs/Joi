@@ -239,6 +239,30 @@ Keep responses brief and action-oriented.
 
 No restart needed - prompts are loaded dynamically.
 
+### 8.5 "I'm Back" Instructions (Optional)
+
+After every start (and after an outage that dropped people's messages) Joi writes to the
+owner in her own words, and tells everyone whose messages were dropped that she was offline.
+The built-in instructions work without any file. To tune them, create
+`/var/lib/joi/prompts/_back_online.txt`; each `[section]` line starts one instruction, lines
+starting with `#` are comments, and a missing section keeps its default:
+
+```
+# Joi's "I'm back" instructions
+[owner_short]
+You were just switched on again. Say a short hello that you're back.
+
+[owner_curious]
+You were switched off and have just been turned on again. You might want to ask why, or what changed.
+
+[others_offline]
+You were offline for a while and could not read or answer messages. Tell them briefly that you were offline and are back.
+```
+
+`owner_short` is used after a clean restart under 15 minutes, `owner_curious` after anything
+longer, an update, a reboot, a crash or a Signal outage. The file is fingerprinted (tamper
+check): creating or editing it while Joi runs stops her, and the change counts after a restart.
+
 ---
 
 ## 9. Consolidation Model (Optional)
