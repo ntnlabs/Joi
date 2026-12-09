@@ -1628,8 +1628,7 @@ def _record_downtime(since: int, until: int, reason: str, updated: bool) -> Tupl
 BACK_ONLINE_PROMPT_FILE = "_back_online.txt"  # in the prompts dir root, next to default.txt
 BACK_ONLINE_DEFAULTS = {
     "owner_short": "You were just switched on again. Say a short hello that you're back.",
-    "owner_curious": ("You were switched off and have just been turned on again. "
-                      "You might want to ask why, or what changed."),
+    "owner_curious": "You were away for a while and are back now. You might want to ask why, or what changed.",
     "others_offline": ("You were offline for a while and could not read or answer messages. "
                        "Tell them briefly that you were offline and are back."),
 }
@@ -1640,6 +1639,9 @@ BACK_ONLINE_FALLBACKS = {  # sent when generation fails
 BACK_ONLINE_SHORT_MS = 15 * 60 * 1000  # a shorter clean restart gets the short hello (15 min, as the backlog rule)
 # An "up" this soon after a keep-alive recovery belongs to that outage (its missed, its span)
 MESH_UP_AFTER_RECOVERY_MS = 5 * 60 * 1000
+# Mesh pauses signal-cli after 2 missed 60 s checks: a shorter downtime of Joi's cannot have paused
+# it, so no "up" follows and the keep-alive sends the owner's message on its first in-sync ping
+MESH_PAUSE_AFTER_MS = 2 * 60 * 1000
 _DOWNTIME_FACTS = {
     "clean": "you were switched off for a while",
     "reboot": "the computer you live on was restarted",
@@ -1961,13 +1963,16 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
     Also writes Joi's last-alive time, and keeps the mesh online state: 2 missed pings in a row
     make mesh offline (unreachable); a ping that gets through ends an unreachable outage, and 4
     in-sync pings in a row end a stopped one whose "up" was lost. Either recovery resends the
-    dropped rows. An in-sync ping while mesh is online, no resend pass runs and a downtime of
-    Joi's is pending sends the owner's "I'm back" (in the background): mesh did not pause, so no
-    "up" comes for it.
+    dropped rows. The owner's "I'm back" for a pending downtime of Joi's normally follows mesh's
+    "up" (on_mesh_online). The keep-alive sends it (in the background) only when no "up" will:
+    on the first in-sync ping if the downtime was shorter than MESH_PAUSE_AFTER_MS (mesh did not
+    pause), else after MESH_BACK_WITHOUT_UP_CHECKS in-sync pings in a row (the "up" was lost).
     Independent of the scheduler (an LLM generation can block that for minutes).
     """
     failures = in_sync_checks = 0
     in_sync_stop: Optional[int] = None  # the stop token the in-sync count belongs to
+    back_checks = 0  # in-sync pings in a row while the same downtime record waits for its "I'm back"
+    back_pending: Optional[str] = None  # that record (a new or merged one starts the count again)
     while not stop.wait(MESH_KEEPALIVE_SECONDS):
         reachable, reason, stop_token = False, None, None
         try:
@@ -2010,10 +2015,21 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
                 "error_type": type(exc).__name__, "action": "mesh_state_failed",
             })
         try:
-            # Not while a resend pass runs: its hook sends it, after the held messages
+            # Counted only on in-sync pings while mesh is online and no resend pass runs (a running
+            # pass's hook sends it, after the held messages); anything else starts the count again
+            pending = None
             if (reason == "in_sync" and not (_resend_thread is not None and _resend_thread.is_alive())
-                    and mesh_is_online() and memory.get_state("pending_back_online")):
-                _start_owner_back_online("keepalive")
+                    and mesh_is_online()):
+                pending = memory.get_state("pending_back_online") or None
+            if pending is None:
+                back_checks, back_pending = 0, None
+            else:
+                back_checks = back_checks + 1 if pending == back_pending else 1
+                back_pending = pending
+                gap = json.loads(pending)
+                if gap["until"] - gap["since"] < MESH_PAUSE_AFTER_MS or back_checks >= MESH_BACK_WITHOUT_UP_CHECKS:
+                    back_checks, back_pending = 0, None
+                    _start_owner_back_online("keepalive")
         except Exception as exc:
             logger.error("Keep-alive: owner back-online message not started", extra={
                 "error_type": type(exc).__name__, "action": "back_online_start_failed",
@@ -3343,7 +3359,7 @@ def _generate_proactive_message(
             include_archived=True,
         )
         if _evening_msgs:
-            # _STORAGE_PREFIXES covers JOI-WIND + JOI-REMINDER; wakeup outbounds
+            # _STORAGE_PREFIXES covers every stored prefix but wakeup; wakeup outbounds
             # use [JOI-WAKEUP] (scheduler.py) so strip that locally too without
             # modifying the global tuple (other callers depend on its shape).
             _strippable_prefixes = _STORAGE_PREFIXES + ("[JOI-WAKEUP] ",)
