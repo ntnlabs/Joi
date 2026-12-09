@@ -31,6 +31,12 @@ _IN_FLIGHT_GIVE_UP_MINUTES = 20  # queued/stalled with no update this long: drop
 _OUTBOX_RETENTION_DAYS = 7       # final rows are purged after this
 
 
+# Outbox kinds whose "sent" actions record them (in history, Wind state, alerts delivered)
+_SENT_ACTION_KINDS = ("wind", "wakeup", "alert", "tamper", "back_online", "offline_notice")
+# Joi's "I'm back" / "I was offline": the history prefix each is stored with once sent
+_BACK_ONLINE_PREFIXES = {"back_online": "[JOI-BACK] ", "offline_notice": "[JOI-NOTICE] "}
+
+
 def _tamper_alert_deadline() -> float:
     """Seconds the tamper alert may delay the stop: JOI_TAMPER_ALERT_DEADLINE_SECONDS, 1-5.
 
@@ -273,6 +279,9 @@ class Scheduler:
             for row in self._memory.get_alert_outbox():
                 if row["state"] in ("sent", "delivered", "read") and row.get("sent_handled_at") is None:
                     self._sent_outbox_ids.put(row["message_id"])
+            # and for "I'm back" / "I was offline": in history only once sent
+            for row in self._memory.get_unrecorded_notices():
+                self._sent_outbox_ids.put(row["message_id"])
 
         logger.info("Scheduler active", extra={"first_tick_in_seconds": self._interval})
 
@@ -910,16 +919,16 @@ class Scheduler:
     def on_outbox_state(self, row: dict, state: str) -> None:
         """Called by the status endpoint (FastAPI threadpool) for every push while a row is sent/delivered/read.
 
-        Only queues the message_id of a Wind/wake-up row: its "sent" actions run on the
-        scheduler thread in the next tick (_handle_sent_outbox), or earlier if the user writes
-        first (record_sent_for_conversation). Duplicates are normal (receipts, mesh retries);
-        the claim runs them once.
+        Only queues the message_id of a Wind/wake-up/alert/back-online row: its "sent" actions
+        run on the scheduler thread in the next tick (_handle_sent_outbox), or earlier if the user
+        writes first (record_sent_for_conversation). Duplicates are normal (receipts, mesh
+        retries); the claim runs them once.
         """
-        if row.get("kind") in ("wind", "wakeup", "alert", "tamper") and row.get("state") in ("sent", "delivered", "read"):
+        if row.get("kind") in _SENT_ACTION_KINDS and row.get("state") in ("sent", "delivered", "read"):
             self._sent_outbox_ids.put(row["message_id"])
 
     def _handle_sent_outbox(self) -> None:
-        """Each tick: run the "sent" actions of every Wind/wake-up row queued by on_outbox_state."""
+        """Each tick: run the "sent" actions of every row queued by on_outbox_state."""
         while True:
             try:
                 message_id = self._sent_outbox_ids.get_nowait()
@@ -928,10 +937,11 @@ class Scheduler:
             self._run_sent_actions(message_id)
 
     def record_sent_for_conversation(self, conversation_id: str) -> int:
-        """Record this conversation's Wind/wake-up messages mesh reported sent but not recorded yet.
+        """Record this conversation's Wind/wake-up and "I'm back"/"I was offline" messages mesh
+        reported sent but not recorded yet.
 
         Called by the inbound path before a user message is handled, so a reply that arrives
-        before the next tick finds the message in history and its topic awaiting a response.
+        before the next tick finds the message in history (and a Wind topic awaiting a response).
         The lock waits for a drain already running the same row; the claim keeps it once.
         Returns how many messages it recorded.
         """
@@ -940,7 +950,8 @@ class Scheduler:
         recorded = 0
         with self._sent_actions_lock:
             try:
-                rows = self._memory.get_unrecorded_sent(conversation_id)
+                rows = (self._memory.get_unrecorded_sent(conversation_id)
+                        + self._memory.get_unrecorded_notices(conversation_id))
             except _DB_ERRORS as e:
                 logger.critical("DB error looking up sent messages - SHUTTING DOWN", extra={
                     "error_type": type(e).__name__, "action": "outbox_sent_lookup_db_fail",
@@ -958,7 +969,8 @@ class Scheduler:
         return recorded
 
     def _run_sent_actions(self, message_id: str) -> bool:
-        """Record a Wind/wake-up message as sent, once: only the caller that wins the claim runs it.
+        """Record a Wind/wake-up/alert/back-online message as sent, once: only the caller that wins
+        the claim runs it.
 
         Runs on the scheduler thread (drain, legacy "ok" at the send) and on the inbound path
         (record_sent_for_conversation), under _sent_actions_lock. The first arrival at sent,
@@ -973,7 +985,7 @@ class Scheduler:
             kind = None
             try:
                 row = self._memory.get_outbox(message_id)
-                if row is None or row["kind"] not in ("wind", "wakeup", "alert", "tamper"):
+                if row is None or row["kind"] not in _SENT_ACTION_KINDS:
                     return False
                 kind = row["kind"]
                 if not self._memory.claim_sent_actions(message_id, int(time.time() * 1000)):
@@ -982,6 +994,8 @@ class Scheduler:
                     self._on_wind_sent(row)
                 elif kind in ("alert", "tamper"):
                     self._on_alert_sent(row)
+                elif kind in _BACK_ONLINE_PREFIXES:
+                    self._on_back_online_sent(row)
                 else:
                     self._on_wakeup_sent(row)
             except _DB_ERRORS as e:
@@ -1028,6 +1042,22 @@ class Scheduler:
         logger.info("Alert delivered", extra={
             "kind": row["kind"], "count": len(meta.get("alert_ids") or []), "action": "alert_delivered",
         })
+
+    def _on_back_online_sent(self, row: dict) -> None:
+        """An "I'm back" / "I was offline" message reached sent: now it goes into that conversation's history."""
+        prefix = _BACK_ONLINE_PREFIXES[row["kind"]]
+        msg_id = str(uuid.uuid4())
+        self._memory.store_message(
+            message_id=msg_id,
+            direction="outbound",
+            content_type="text",
+            content_text=prefix + row["text"],
+            timestamp=self._sent_at_ms(row),
+            conversation_id=row["conversation_id"],
+        )
+        original_en = (row["meta"] or {}).get("original_en")
+        if original_en and original_en != row["text"]:
+            self._memory.update_translated_text(msg_id, prefix + original_en)
 
     def _on_wind_sent(self, row: dict) -> None:
         """A Wind message reached sent: what _check_wind_impulse did right after a successful send."""

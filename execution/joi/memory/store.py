@@ -568,7 +568,8 @@ CREATE TABLE IF NOT EXISTS joi_alerts (
 -- States: unsent < queued < stalled < sent < delivered < read; terminal: failed, dropped, resent.
 CREATE TABLE IF NOT EXISTS outbox (
     message_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,                   -- reply, reaction, command, wind, wakeup, reminder, note_reminder, alert, tamper
+    kind TEXT NOT NULL,                   -- reply, reaction, command, wind, wakeup, reminder, note_reminder, alert, tamper,
+                                          -- back_online, offline_notice
     conversation_id TEXT NOT NULL,
     conv_type TEXT NOT NULL,              -- 'direct' or 'group'
     recipient_id TEXT NOT NULL,
@@ -581,13 +582,16 @@ CREATE TABLE IF NOT EXISTS outbox (
     signal_timestamp INTEGER,
     created_at INTEGER NOT NULL,          -- epoch ms
     updated_at INTEGER NOT NULL,          -- epoch ms
-    sent_handled_at INTEGER               -- epoch ms; Wind/wake-up "sent" actions ran (once)
+    sent_handled_at INTEGER               -- epoch ms; the "sent" actions ran (once)
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state);
 -- Wind/wake-up rows whose "sent" actions have not run: the in-flight gate and the
 -- before-the-reply lookup run per conversation on every tick / inbound message
 CREATE INDEX IF NOT EXISTS idx_outbox_unrecorded ON outbox(conversation_id)
     WHERE sent_handled_at IS NULL AND kind IN ('wind', 'wakeup');
+-- The same for Joi's "I'm back" / "I was offline" messages (looked up before every reply)
+CREATE INDEX IF NOT EXISTS idx_outbox_unrecorded_notice ON outbox(conversation_id)
+    WHERE sent_handled_at IS NULL AND kind IN ('back_online', 'offline_notice');
 
 -- sqlite-vec virtual tables: dense vector index per surface, keyed by main-table rowid.
 -- Created here for fresh installs; migration code creates them for existing DBs.
@@ -2614,7 +2618,7 @@ class MemoryStore:
         return row is not None
 
     def claim_sent_actions(self, message_id: str, now_ms: int) -> bool:
-        """Take the one-time right to run a row's "sent" actions (Wind/wake-up records).
+        """Take the one-time right to run a row's "sent" actions (Wind/wake-up/alert/back-online records).
 
         True for exactly one caller, and only once the row is sent/delivered/read.
         """
@@ -2636,6 +2640,23 @@ class MemoryStore:
         Uses idx_outbox_unrecorded (same WHERE terms).
         """
         where = "sent_handled_at IS NULL AND kind IN ('wind', 'wakeup') AND state IN ('sent', 'delivered', 'read')"
+        params: list = []
+        if conversation_id is not None:
+            where = "conversation_id = ? AND " + where
+            params.append(conversation_id)
+        rows = self._connect().execute(
+            f"SELECT * FROM outbox WHERE {where} ORDER BY created_at", params
+        ).fetchall()
+        return [self._outbox_row(r) for r in rows]
+
+    def get_unrecorded_notices(self, conversation_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """back_online/offline_notice rows that reached sent/delivered/read but are not in history yet.
+
+        One conversation's rows, or every conversation's when conversation_id is None (restart).
+        Uses idx_outbox_unrecorded_notice (same WHERE terms).
+        """
+        where = ("sent_handled_at IS NULL AND kind IN ('back_online', 'offline_notice') "
+                 "AND state IN ('sent', 'delivered', 'read')")
         params: list = []
         if conversation_id is not None:
             where = "conversation_id = ? AND " + where

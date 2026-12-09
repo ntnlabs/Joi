@@ -60,6 +60,7 @@ from config import (
     ensure_prompts_dir,
     sanitize_scope,
 )
+from config.prompts import PROMPTS_DIR
 from config.logging_config import configure_logging
 
 # Configure structured logging early
@@ -68,7 +69,7 @@ from ingestion import run_auto_ingestion, INGESTION_DIR
 from llm import OllamaClient
 from memory import MemoryConsolidator, MemoryStore
 from memory.pinning import MAX_CORE_FACTS  # import here so a bad JOI_MAX_PINNED_FACTS fails at startup
-from memory.store import ago_label, duration_label
+from memory.store import _when_label, ago_label, duration_label
 
 # Import Wind module (path already set above)
 from wind import WindOrchestrator, WindConfig
@@ -1332,8 +1333,9 @@ def _check_fingerprints() -> List[str]:
 # --- Lifecycle Events ---
 
 # Joi senses a code update: the commit she runs on is compared with the one
-# from her last start. Only *that* and *when* reach the LLM, in the owner's
-# replies for CODE_UPDATE_NOTICE_HOURS; commit messages never do.
+# from her last start. Only *that* and *when* reach the LLM: as a fact line in
+# her "I'm back" to the owner, and in the owner's replies for
+# CODE_UPDATE_NOTICE_HOURS; commit messages never do.
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CODE_UPDATE_NOTICE_HOURS = 24
 
@@ -1363,7 +1365,8 @@ def _read_git_head(repo: Path) -> Optional[str]:
 def _check_code_update() -> bool:
     """Record when the code was updated, if the commit differs from last start.
 
-    True when the code changed since the last start (never on the first start).
+    True when the code changed since the last start (never on the first start). No alert: the
+    owner hears it as the "you were updated" fact line of her "I'm back".
     """
     try:
         commit = _read_git_head(REPO_ROOT)
@@ -1379,7 +1382,6 @@ def _check_code_update() -> bool:
         return False
     if previous:
         memory.set_state("code_updated_at", str(int(time.time() * 1000)))
-        memory.add_alert("code_update")
         logger.info("Code updated since last start", extra={
             "from_commit": previous[:12],
             "to_commit": commit[:12],
@@ -1404,6 +1406,9 @@ _keepalive_stop = threading.Event()
 _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
+# A longer gap between two last-alive writes means the VM was frozen or suspended (no restart):
+# the gap counts as Joi's downtime, like one a start classifies
+JOI_FROZEN_AFTER_MS = 2 * MESH_KEEPALIVE_SECONDS * 1000
 # In-sync keep-alives in a row (~152 s) that end a stopped/signal_unlinked/clock_skew outage whose "up" was
 # lost. Mesh's graceful stop ends within 60 s (TimeoutStopSec), so this many cannot all fall in it.
 MESH_BACK_WITHOUT_UP_CHECKS = 4
@@ -1420,6 +1425,7 @@ TAMPER_DOWNTIME_MARGIN_MS = 60_000  # a tamper alert this long before the last-a
 _PROC_STAT = "/proc/stat"
 _mesh_state_lock = threading.Lock()  # read-and-change of the offline state is one step
 _alive_lock = threading.Lock()  # no last-alive write once shutdown wrote its clean-stop mark
+_pending_lock = threading.Lock()  # read-and-change of pending_back_online is one step
 
 
 def _now_ms() -> int:
@@ -1517,20 +1523,6 @@ def _set_mesh_online(source: str, now_ms: Optional[int] = None,
     return duration
 
 
-def on_mesh_online(info: dict) -> None:
-    """Mesh is back and the resend pass for it has finished. Nothing to do yet.
-
-    info: offline_since (ms, None if Joi did not see mesh offline), online_at (ms), missed
-    ({conversation_id: dropped inbound count}, from mesh's "up"), joi_quiet_since (ms or None)
-    and resend_ok (False when the resend pass ended early on an error: held messages may not
-    have gone out).
-    """
-    logger.debug("Mesh online: resend pass done", extra={
-        "offline_since": info.get("offline_since"), "missed_conversations": len(info.get("missed") or {}),
-        "resend_ok": info.get("resend_ok"), "action": "mesh_online_ready",
-    })
-
-
 def current_outage_ms() -> int:
     """The longest gap right now: mesh offline so far, or Joi's own downtime not yet handled; else 0."""
     now = _now_ms()
@@ -1546,10 +1538,23 @@ def current_outage_ms() -> int:
 
 
 def _mark_alive(stop: threading.Event) -> None:
-    """Write joi_last_alive_at = now, unless shutdown began (its clean-stop mark must stay the newer one)."""
+    """Write joi_last_alive_at = now, unless shutdown began (its clean-stop mark must stay the newer one).
+
+    A gap of more than JOI_FROZEN_AFTER_MS since the previous write means the VM was frozen or
+    suspended without a restart: that gap goes into pending_back_online first (crash), as a start
+    would record it, so the outage Joi reports and her "I'm back" cover it.
+    """
     with _alive_lock:
-        if not stop.is_set():
-            memory.set_state("joi_last_alive_at", str(_now_ms()))
+        if stop.is_set():
+            return
+        now = _now_ms()
+        last = _state_int("joi_last_alive_at")
+        if last is not None and now - last > JOI_FROZEN_AFTER_MS:
+            record, merged = _record_downtime(last, now, "crash", False)
+            logger.warning("Joi was frozen: the gap counts as downtime", extra={
+                "down_ms": now - last, "reason": record["reason"], "merged": merged, "action": "joi_frozen",
+            })
+        memory.set_state("joi_last_alive_at", str(now))
 
 
 def _boot_time_ms() -> Optional[int]:
@@ -1568,8 +1573,7 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
     """Why Joi was down since her last-alive time: tamper, reboot, clean or crash (first that fits).
 
     Run once at startup, before the keep-alive writes a new last-alive time. Stores the result as
-    pending_back_online, merged with one not handled yet (earliest since, the more severe reason:
-    tamper > crash > reboot > clean, updated if either was). None on the first start.
+    pending_back_online, merged with one not handled yet (_record_downtime). None on the first start.
     """
     last_alive = _state_int("joi_last_alive_at")
     if last_alive is None:
@@ -1584,23 +1588,371 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
         reason = "clean"
     else:
         reason = "crash"
-    result = {"since": last_alive, "until": now_ms, "reason": reason, "updated": bool(updated)}
-    pending = memory.get_state("pending_back_online")
-    if pending:  # an earlier gap not handled yet: one record from its start to now
-        earlier = json.loads(pending)
-        result = {
-            "since": min(earlier["since"], last_alive),
-            "until": now_ms,
-            "reason": max(earlier["reason"], reason, key=_DOWNTIME_SEVERITY.index),
-            "updated": bool(earlier["updated"]) or bool(updated),
-        }
-    memory.set_state("pending_back_online", json.dumps(result))
+    result, merged = _record_downtime(last_alive, now_ms, reason, updated)
     logger.info("Joi was down", extra={
         "reason": result["reason"], "this_reason": reason, "down_ms": now_ms - result["since"],
-        "updated": result["updated"], "merged": bool(pending), "boot_time_known": boot is not None,
+        "updated": result["updated"], "merged": merged, "boot_time_known": boot is not None,
         "action": "joi_downtime",
     })
     return result
+
+
+def _record_downtime(since: int, until: int, reason: str, updated: bool) -> Tuple[dict, bool]:
+    """Store a gap of Joi's as pending_back_online, merged with one not handled yet.
+
+    Merged: one record from the earliest since to the latest until, the more severe reason
+    (tamper > crash > reboot > clean), updated if either was. Returns (the stored record, merged).
+    """
+    record = {"since": since, "until": until, "reason": reason, "updated": bool(updated)}
+    with _pending_lock:
+        raw = memory.get_state("pending_back_online")
+        if raw:
+            earlier = json.loads(raw)
+            record = {
+                "since": min(earlier["since"], since),
+                "until": max(earlier["until"], until),
+                "reason": max(earlier["reason"], reason, key=_DOWNTIME_SEVERITY.index),
+                "updated": bool(earlier["updated"]) or bool(updated),
+            }
+        memory.set_state("pending_back_online", json.dumps(record))
+    return record, bool(raw)
+
+
+# --- Joi's "I'm back" (owner) and "I was offline" (others) ---
+# The owner hears from her once per start (and per freeze), in her own words, as soon as mesh is
+# ready: from on_mesh_online after mesh's "up", or from the keep-alive when mesh did not pause (no
+# "up" comes then). Everyone whose waiting messages mesh dropped (up.missed) gets a short "I was
+# offline". Code supplies only fact lines and the short/curious choice, never repo or git text;
+# the instructions are tunable in the prompts dir. History gets them only once sent.
+
+BACK_ONLINE_PROMPT_FILE = "_back_online.txt"  # in the prompts dir root, next to default.txt
+BACK_ONLINE_DEFAULTS = {
+    "owner_short": "You were just switched on again. Say a short hello that you're back.",
+    "owner_curious": ("You were switched off and have just been turned on again. "
+                      "You might want to ask why, or what changed."),
+    "others_offline": ("You were offline for a while and could not read or answer messages. "
+                       "Tell them briefly that you were offline and are back."),
+}
+BACK_ONLINE_FALLBACKS = {  # sent when generation fails
+    "back_online": "I'm back.",
+    "offline_notice": "I was offline for a while and couldn't read messages. I'm back now.",
+}
+BACK_ONLINE_SHORT_MS = 15 * 60 * 1000  # a shorter clean restart gets the short hello (15 min, as the backlog rule)
+# An "up" this soon after a keep-alive recovery belongs to that outage (its missed, its span)
+MESH_UP_AFTER_RECOVERY_MS = 5 * 60 * 1000
+_DOWNTIME_FACTS = {
+    "clean": "you were switched off for a while",
+    "reboot": "the computer you live on was restarted",
+    "crash": "you were switched off unexpectedly",
+    "tamper": "you stopped yourself because your files changed",
+}
+_UPDATED_FACT = "you were updated"
+_SIGNAL_DOWN_FACT = "your Signal app was down; you couldn't send or receive"
+_back_online_lock = threading.Lock()  # one owner message at a time: the up hook and the keep-alive may both try
+_offline_notice_lock = threading.Lock()  # "was this up's missed handled" is read and written in one step
+_last_mesh_outage: Optional[Tuple[int, int]] = None  # (since, until) of the latest mesh outage seen ending
+
+
+def _back_online_instructions() -> Dict[str, str]:
+    """The three instructions: <prompts dir>/_back_online.txt over the built-in defaults.
+
+    Format: a line "[owner_short]", "[owner_curious]" or "[others_offline]" starts a section; the
+    lines up to the next section are its instruction. Lines starting with "#" are comments. A
+    missing file, section or empty section keeps the default. Read on each use: the file is
+    fingerprinted (prompts root *.txt), so an edit stops Joi and counts after the restart.
+    Conversation prompts live in users/ and groups/, so this file is never one of them.
+    """
+    instructions = dict(BACK_ONLINE_DEFAULTS)
+    try:
+        raw = (Path(PROMPTS_DIR) / BACK_ONLINE_PROMPT_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return instructions
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Back-online instructions not readable: defaults used", extra={
+            "error_type": type(exc).__name__, "action": "back_online_prompt_unreadable",
+        })
+        return instructions
+    sections: Dict[str, List[str]] = {}
+    current: Optional[str] = None
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            current = stripped[1:-1].strip()
+            sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line.rstrip())
+    unknown = [name for name in sections if name not in instructions]
+    if unknown:
+        logger.warning("Back-online instructions: unknown sections ignored", extra={
+            "count": len(unknown), "action": "back_online_prompt_unknown",
+        })
+    for name in instructions:
+        text = "\n".join(sections.get(name, [])).strip()
+        if text:
+            instructions[name] = text
+    return instructions
+
+
+def _take_pending_back_online() -> Optional[dict]:
+    """Read and clear pending_back_online in one step; None if there is none."""
+    with _pending_lock:
+        raw = memory.get_state("pending_back_online")
+        if not raw:
+            return None
+        memory.set_state("pending_back_online", "")
+    return json.loads(raw)
+
+
+def on_mesh_online(info: dict) -> None:
+    """Mesh is back and its resend pass has finished: Joi's "I'm back" and "I was offline".
+
+    Runs in the resend-pass thread, so the held messages went out first. info: offline_since (ms,
+    None if Joi did not see mesh offline), online_at (ms), missed ({conversation_id: dropped
+    inbound count}, from mesh's "up"), joi_quiet_since (ms or None), epoch (the "up"'s; None for a
+    keep-alive recovery) and resend_ok (False when the pass ended early on an error: the messages
+    still go out). It can run more than once for one outage (an "up" retry, a keep-alive
+    recovery): the owner's message follows a pending downtime once, the missed of an "up" once.
+    """
+    global _last_mesh_outage
+    if info.get("resend_ok") is False:
+        logger.warning("Resend pass incomplete: back-online messages go out anyway", extra={
+            "action": "back_online_resend_incomplete",
+        })
+    online_at = info["online_at"]
+    if info.get("offline_since") is not None:
+        _last_mesh_outage = (info["offline_since"], online_at)
+    owner_id = policy_manager.get_owner_id()
+    missed = _missed_to_notify(info, owner_id)
+    signal_span = None
+    if owner_id and owner_id in missed:
+        # The owner's waiting messages were dropped: Signal was down for her (no technical reason)
+        since = info.get("offline_since")
+        if since is None and _last_mesh_outage is not None and online_at - _last_mesh_outage[1] <= MESH_UP_AFTER_RECOVERY_MS:
+            since = _last_mesh_outage[0]  # the keep-alive recovery just before this "up"
+        if since is None:
+            since = info.get("joi_quiet_since")
+        signal_span = (since, online_at)
+    try:
+        _send_owner_back_online("up" if info.get("epoch") else "keepalive_recovery", signal_span)
+    except Exception as exc:
+        logger.error("Owner back-online message failed", extra={
+            "error_type": type(exc).__name__, "action": "back_online_failed",
+        })
+    others = [cid for cid in missed if cid != owner_id]
+    if not others:
+        return
+    instruction = _back_online_instructions()["others_offline"]
+    handed = sum(1 for cid in others if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id))
+    logger.info("Offline notices handed to mesh", extra={
+        "conversations": len(others), "handed": handed, "action": "back_online_notice",
+    })
+
+
+def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
+    """The conversations of info["missed"] to tell, once per "up" (its epoch is persisted first:
+    a crash in between means no message, never two). Only ids Joi's own policy knows (allowed
+    senders, the owner, configured groups): mesh naming an id is never enough."""
+    missed = info.get("missed") or {}
+    if not missed:
+        return {}
+    epoch = info.get("epoch")
+    with _offline_notice_lock:
+        if epoch and memory.get_state("offline_notice_epoch") == epoch:
+            logger.info("Missed conversations of this up already handled", extra={
+                "epoch": epoch[:8], "action": "back_online_missed_repeat",
+            })
+            return {}
+        if epoch:
+            memory.set_state("offline_notice_epoch", epoch)
+    known = set(policy_manager.get_allowed_senders()) | set(policy_manager.get_groups())
+    if owner_id:
+        known.add(owner_id)
+    keep = {cid: n for cid, n in missed.items() if cid in known}
+    if len(keep) < len(missed):
+        logger.warning("Missed conversations Joi does not know: not told", extra={
+            "count": len(missed) - len(keep), "action": "back_online_unknown_missed",
+        })
+    return keep
+
+
+def _send_owner_back_online(source: str, signal_span: Optional[Tuple[Optional[int], int]] = None) -> None:
+    """The owner's one message for a pending downtime of Joi's and/or a Signal outage that dropped
+    her waiting messages (signal_span: (since or None, until)).
+
+    One at a time: the up hook and the keep-alive may both try, the second one skips. The pending
+    record is taken (cleared) first, so no later trigger and no config push counts that gap again;
+    an error before the hand-off puts it back for the next try. Short after a clean restart under
+    15 min (not updated, Signal fine), else curious. No owner configured: the record is cleared.
+    """
+    if not _back_online_lock.acquire(blocking=False):
+        logger.info("Owner back-online message already under way", extra={
+            "source": source, "action": "back_online_busy",
+        })
+        return
+    try:
+        record = _take_pending_back_online()
+        if record is None and signal_span is None:
+            return
+        owner_id = policy_manager.get_owner_id()
+        if not owner_id:
+            logger.info("No owner configured: no back-online message", extra={
+                "source": source, "action": "back_online_no_owner",
+            })
+            return
+        try:
+            tz = _get_tz(owner_id)
+            now = datetime.fromtimestamp(_now_ms() / 1000, timezone.utc)
+
+            def with_span(fact: str, since: Optional[int], until: int) -> str:
+                if since is None:
+                    return fact
+                return f"{fact} ({_when_label(since, until, tz, now)}, {duration_label(until - since)})"
+
+            facts: List[str] = []
+            short = False
+            if record is not None:
+                since, until, reason, updated = record["since"], record["until"], record["reason"], record["updated"]
+                if updated:
+                    facts.append(with_span(_UPDATED_FACT, since, until))
+                if reason != "clean" or not updated:  # an update's clean restart is the update itself
+                    facts.append(with_span(_DOWNTIME_FACTS[reason], since, until))
+                short = reason == "clean" and not updated and until - since < BACK_ONLINE_SHORT_MS
+            if signal_span is not None:
+                facts.append(with_span(_SIGNAL_DOWN_FACT, *signal_span))
+                short = False
+            style = "owner_short" if short else "owner_curious"
+            handed = _send_back_online_message(owner_id, "back_online", _back_online_instructions()[style], facts,
+                                               owner_id)
+        except BaseException:
+            if record is not None:  # not handed over: the next trigger tries again
+                _record_downtime(record["since"], record["until"], record["reason"], record["updated"])
+            raise
+        logger.log(logging.INFO if handed else logging.WARNING,
+                   "Owner back-online message handed to mesh" if handed
+                   else "Owner back-online message refused by mesh, not retried", extra={
+                       "style": style, "reason": record["reason"] if record else None,
+                       "updated": bool(record and record["updated"]), "signal_down": signal_span is not None,
+                       "source": source, "action": "back_online_owner",
+                   })
+    finally:
+        _back_online_lock.release()
+
+
+def _start_owner_back_online(source: str) -> None:
+    """The owner's message in the background: the keep-alive never waits for an LLM."""
+    def run() -> None:
+        try:
+            _send_owner_back_online(source)
+        except Exception as exc:
+            logger.error("Owner back-online message failed", extra={
+                "error_type": type(exc).__name__, "action": "back_online_failed",
+            })
+
+    threading.Thread(target=run, name="back-online", daemon=True).start()
+
+
+def _send_back_online_message(conversation_id: str, kind: str, instruction: str, facts: List[str],
+                              owner_id: Optional[str]) -> bool:
+    """Generate one back_online / offline_notice message and hand it to mesh; True when the outbox took it.
+
+    Generated through the message queue (normal priority: people's messages go first); on failure
+    the plain fallback goes out. Translated like Wind (a failed translation stops Joi). Ignores
+    quiet hours and snooze. History gets it only once sent (the scheduler's sent actions; a legacy
+    mesh's "ok" is queued for them here). Never logs the text.
+    """
+    try:
+        text = message_queue.enqueue(
+            message_id=f"{kind}-{uuid.uuid4().hex[:12]}",
+            handler=lambda _msg: _generate_back_online_message(conversation_id, instruction, facts),
+            is_owner=False,
+            timeout=600.0,
+        )
+    except Exception as exc:
+        logger.warning("Back-online: generation did not run", extra={
+            "kind": kind, "error_type": type(exc).__name__, "action": "back_online_generate_failed",
+        })
+        text = None
+    if not text:
+        text = BACK_ONLINE_FALLBACKS[kind]
+        logger.warning("Back-online: plain fallback text", extra={"kind": kind, "action": "back_online_fallback"})
+    original_en = text
+    lang = get_translate_lang_by_id(conversation_id)
+    if lang:
+        translated = _translate_text(text, lang, "outbound")
+        if translated is None:
+            logger.info("Translation failure, halting", extra={
+                "kind": kind, "direction": "outbound", "action": "translate_halt",
+            })
+            os._exit(78)
+        text = translated
+    message_id = str(uuid.uuid4())
+    handed = _send_to_mesh(
+        recipient_id="owner" if conversation_id == owner_id else conversation_id,
+        recipient_transport_id=conversation_id,
+        conversation=InboundConversation(type="direct" if conversation_id.startswith("+") else "group",
+                                         id=conversation_id),
+        text=text,
+        reply_to=None,
+        is_critical=kind == "back_online",  # one per start, like the alert it replaces
+        kind=kind,
+        meta={"original_en": original_en},
+        message_id=message_id,
+    )
+    if handed and scheduler is not None:
+        row = memory.get_outbox(message_id)
+        if row is not None and row["state"] in ("sent", "delivered", "read"):
+            scheduler.on_outbox_state(row, row["state"])  # a legacy mesh answers "ok" once sent
+    return handed
+
+
+def _generate_back_online_message(conversation_id: str, instruction: str, facts: List[str]) -> Optional[str]:
+    """Joi's "I'm back" / "I was offline" in that conversation's character; None if generation fails.
+
+    The context a reply there gets (model and persona, facts and summaries, recent history), then
+    the instruction and the fact lines as the last turn. Logs no text.
+    """
+    conv_type = "direct" if conversation_id.startswith("+") else "group"
+    sender_id = conversation_id if conv_type == "direct" else ""
+    custom_model = get_model_for_conversation(
+        conversation_type=conv_type, conversation_id=conversation_id, sender_id=sender_id,
+    )
+    if custom_model:
+        base_prompt = get_prompt_for_conversation_optional(
+            conversation_type=conv_type, conversation_id=conversation_id, sender_id=sender_id,
+        ) or ""
+    else:
+        base_prompt = get_prompt_for_conversation(
+            conversation_type=conv_type, conversation_id=conversation_id, sender_id=sender_id,
+        )
+    system = _build_enriched_prompt(base_prompt, None, conversation_id=conversation_id).strip() or None
+    context_size = get_context_for_conversation(
+        conversation_type=conv_type, conversation_id=conversation_id, sender_id=sender_id,
+    )
+    recent = memory.get_recent_messages(
+        limit=context_size if context_size is not None else CONTEXT_MESSAGE_COUNT, conversation_id=conversation_id,
+    )
+    note = instruction
+    if facts:
+        note += "\n\nWhat happened:\n" + "\n".join(f"- {fact}" for fact in facts)
+    note += "\n\nJust the message, nothing else."
+    messages = _build_chat_messages(recent, is_group=conv_type == "group") + [{"role": "user", "content": note}]
+    try:
+        response = llm.chat(messages=messages, system=system, model=custom_model)
+    except Exception as exc:
+        logger.warning("Back-online: generation error", extra={
+            "error_type": type(exc).__name__, "action": "back_online_generate_failed",
+        })
+        return None
+    if response.error or not response.text or not response.text.strip():
+        logger.warning("Back-online: generation failed", extra={"action": "back_online_generate_failed"})
+        return None
+    is_valid, text = validate_output(response.text.strip())
+    if not is_valid or not text:
+        logger.warning("Back-online: generated message failed validation", extra={"action": "back_online_validate"})
+        return None
+    return text[:500]
 
 
 def _mesh_keepalive_loop(stop: threading.Event) -> None:
@@ -1609,7 +1961,10 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
     Also writes Joi's last-alive time, and keeps the mesh online state: 2 missed pings in a row
     make mesh offline (unreachable); a ping that gets through ends an unreachable outage, and 4
     in-sync pings in a row end a stopped one whose "up" was lost. Either recovery resends the
-    dropped rows. Independent of the scheduler (an LLM generation can block that for minutes).
+    dropped rows. An in-sync ping while mesh is online, no resend pass runs and a downtime of
+    Joi's is pending sends the owner's "I'm back" (in the background): mesh did not pause, so no
+    "up" comes for it.
+    Independent of the scheduler (an LLM generation can block that for minutes).
     """
     failures = in_sync_checks = 0
     in_sync_stop: Optional[int] = None  # the stop token the in-sync count belongs to
@@ -1649,10 +2004,19 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
                     in_sync_stop if in_sync_checks >= MESH_BACK_WITHOUT_UP_CHECKS else None))
                 if duration is not None:
                     _start_resend_pass(None, online_info={"offline_since": online_at - duration, "online_at": online_at,
-                                                          "missed": {}, "joi_quiet_since": None})
+                                                          "missed": {}, "joi_quiet_since": None, "epoch": None})
         except Exception as exc:
             logger.error("Keep-alive: mesh online state not updated", extra={
                 "error_type": type(exc).__name__, "action": "mesh_state_failed",
+            })
+        try:
+            # Not while a resend pass runs: its hook sends it, after the held messages
+            if (reason == "in_sync" and not (_resend_thread is not None and _resend_thread.is_alive())
+                    and mesh_is_online() and memory.get_state("pending_back_online")):
+                _start_owner_back_online("keepalive")
+        except Exception as exc:
+            logger.error("Keep-alive: owner back-online message not started", extra={
+                "error_type": type(exc).__name__, "action": "back_online_start_failed",
             })
 
 
@@ -1936,6 +2300,7 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
             "missed": {cid: n for cid, n in missed.items() if isinstance(n, int) and not isinstance(n, bool) and n > 0}
             if isinstance(missed, dict) else {},
             "joi_quiet_since": quiet_since if isinstance(quiet_since, int) and not isinstance(quiet_since, bool) else None,
+            "epoch": epoch,
         }
         # The hook runs in the pass thread once the pass is done; this answer does not wait
         _start_resend_pass(epoch, online_info=info)
@@ -3273,10 +3638,10 @@ def _translate_text(text: str, lang: str, direction: str) -> Optional[str]:
     return translated
 
 
-# Storage prefixes used by Wind/reminder scheduler — strip before sending to LLM.
+# Storage prefixes used by Wind/reminder/alert/back-online sent actions — strip before sending to LLM.
 # Module-level so both _build_chat_messages and _generate_proactive_message
 # (evening context block) can reference the same list.
-_STORAGE_PREFIXES = ("[JOI-WIND] ", "[JOI-REMINDER] ", "[JOI-ALERT] ")
+_STORAGE_PREFIXES = ("[JOI-WIND] ", "[JOI-REMINDER] ", "[JOI-ALERT] ", "[JOI-BACK] ", "[JOI-NOTICE] ")
 
 
 def _build_chat_messages(messages: List, is_group: bool = False) -> List[Dict[str, str]]:
@@ -5273,12 +5638,12 @@ def _resend_outbox_row(row: dict) -> None:
                 "message_id": old_id, "kind": kind, "action": "mesh_resend_too_old",
             })
         return
-    if kind in ("wind", "wakeup"):
-        # Never resent: Wind recorded nothing yet, so nothing happened
+    if kind in ("wind", "wakeup", "back_online", "offline_notice"):
+        # Never resent: nothing was recorded yet (history gets them only once sent), so nothing happened
         if row["state"] != "dropped":
             after = memory.set_outbox_state(old_id, "dropped")
             if after is not None and after["state"] == "dropped":
-                logger.info("Lost Wind message dropped, not resent", extra={
+                logger.info("Lost Wind or back-online message dropped, not resent", extra={
                     "message_id": old_id, "kind": kind, "action": "mesh_resend_wind_dropped",
                 })
         return
