@@ -1093,12 +1093,11 @@ class WindOrchestrator:
         if not messages:
             return
 
-        # Filter out Wind/reminder system messages
+        # Filter out Wind/reminder and "I'm back" / "I was offline" system messages
         user_messages = [
             m for m in messages
             if m.content_text and
-            not m.content_text.startswith("[JOI-WIND]") and
-            not m.content_text.startswith("[JOI-REMINDER]")
+            not m.content_text.startswith(("[JOI-WIND]", "[JOI-REMINDER]", "[JOI-BACK]", "[JOI-NOTICE]"))
         ]
 
         newest_ts = max(m.timestamp for m in messages)

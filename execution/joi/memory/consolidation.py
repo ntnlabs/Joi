@@ -432,10 +432,11 @@ Corrected JSON:"""
         if not messages:
             return None
 
-        # Strip proactive outbound messages ([JOI-REMINDER], [JOI-WIND]) — they are not
+        # Strip proactive outbound messages ([JOI-REMINDER], [JOI-WIND], and Joi's
+        # [JOI-BACK] / [JOI-NOTICE] "I'm back" / "I was offline") — they are not
         # conversation and cause the LLM to confabulate dialogue around them.
         # Normal Joi replies are kept.
-        _PROACTIVE = ("[JOI-REMINDER]", "[JOI-WIND]")
+        _PROACTIVE = ("[JOI-REMINDER]", "[JOI-WIND]", "[JOI-BACK]", "[JOI-NOTICE]")
         messages = [
             m for m in messages
             if not (m.direction == "outbound"

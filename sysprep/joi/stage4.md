@@ -253,7 +253,7 @@ starting with `#` are comments, and a missing section keeps its default:
 You were just switched on again. Say a short hello that you're back.
 
 [owner_curious]
-You were switched off and have just been turned on again. You might want to ask why, or what changed.
+You were away for a while and are back now. You might want to ask why, or what changed.
 
 [others_offline]
 You were offline for a while and could not read or answer messages. Tell them briefly that you were offline and are back.
