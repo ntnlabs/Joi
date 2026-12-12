@@ -416,8 +416,7 @@ Returns current config hash. Used by Joi to detect drift.
   "status": "ok",
   "data": {
     "config_hash": "<sha256-hex>",
-    "hmac_configured": true,           // false = mesh has no key (waiting for bootstrap push)
-    "applied_at_ms": 1708300000500
+    "hmac_configured": true            // false = mesh has no key (waiting for bootstrap push)
   }
 }
 ```

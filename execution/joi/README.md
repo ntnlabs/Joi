@@ -306,7 +306,7 @@ note reminders and alerts. Wind and wake-up messages are dropped. A message held
 minutes goes out unchanged; from 15 minutes on it carries a label such as
 `[Delayed 3 hours: this was on its way when Joi went offline]`, and reminders
 `[Delayed 3 hours: Joi's reminder for 09:30, held up while she was offline]`. Alerts are never
-labelled. A message first sent more than 72 hours ago is marked failed instead. Resends are not
+labelled. A message first sent more than 72 hours ago is marked failed instead (checked before the kind, so Wind, wake-up and "I'm back" rows also end as failed, not dropped). Resends are not
 stored in the conversation history.
 
 ### Keep-alive and offline state
