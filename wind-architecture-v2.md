@@ -786,6 +786,12 @@ existing topic priority / heat scales. No new env vars.
 
 ### Failed proactive sends are silent
 
+> **Fixed on `main`:** a proactive send now goes through Joi's outbox and Wind records it
+> (history, `record_proactive_sent`, topic state) only once mesh reports it `sent`; a failed or
+> dropped send is visible in the outbox state and the log and records nothing. What the text
+> below asks for beyond that (a retry queue, failed-attempt context in the renderer, an
+> operator count) is still open.
+
 When a Wind send fails (mesh 500, Ollama down, generation timeout,
 etc.), v1 handles the topic-state side **correctly** but is otherwise
 **deaf** to the failure. Confirmed by tracing `scheduler.py` impulse

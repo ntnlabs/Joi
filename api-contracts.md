@@ -222,6 +222,7 @@ POST https://mesh:8444/api/v1/message/outbound
 
 ```json
 {
+  "message_id": "<id>",          // Joi's id for this message (1-128 chars). A retry reuses it; mesh makes one if absent
   "transport": "signal",         // Target transport (must match recipient's registered transport)
   "recipient": {
     "id": "owner",               // Canonical identity (for authorization check)
@@ -245,19 +246,62 @@ POST https://mesh:8444/api/v1/message/outbound
 
 ### Response
 
+Mesh does not send inline. It puts the message in an in-memory queue, and a background sender
+hands it to signal-cli one at a time. The answer only says "accepted":
+
 ```json
+HTTP 202
 {
-  "status": "ok",
-  "request_id": "def-456",
-  "timestamp": 1706918401000,
+  "status": "queued",
   "data": {
-    "message_id": "<transport-message-uuid>",
-    "transport": "signal",
-    "sent_at": 1706918401000,
-    "delivered": false           // Updated async via transport receipts
+    "message_id": "<the id from the request, or one mesh made>",
+    "epoch": "<mesh epoch>"
   }
 }
 ```
+
+- `epoch` is a random id mesh makes at startup and again whenever it flushes its queue because Joi
+  went quiet. Joi stores it with the row. On mesh's `up` it resolves only `queued`/`stalled` rows
+  with a different epoch (those were lost), so a message queued after the flush but before `up`
+  reached Joi is never resent.
+- **Duplicate id:** a `message_id` seen in the last 24 h (or still pending) is not queued again; the
+  answer is the same 202 `queued`. This makes a retry after a lost answer safe.
+- The sender tries until Signal accepts it, with delays of 5, 10, 20, 30, 30, ... s. Mesh gives up
+  15 min after it was queued (`failed`, reason `expired`). A send whose outcome is unknown (signal-cli
+  timed out after the request was written) is tried at most once more, then `failed` with reason
+  `send_timeout`.
+- Everything after the answer reaches Joi as a state push: see 3.5. Receipts (`delivered`, `read`)
+  come the same way. A legacy mesh answers `200 {"status": "ok"}` once sent; Joi still accepts
+  that and treats it as `sent`.
+
+**Errors** (body `{"status": "error", "error": "<code>"}`):
+
+| HTTP | `error` | Meaning |
+|------|---------|---------|
+| 503 | `kill_switch_active` | Kill switch on; Joi marks the message `failed` |
+| 503 | `shutting_down` | Mesh is stopping and refuses new messages; Joi keeps the row `unsent` and posts it again later |
+| 400 | `invalid_json` | No body, or not JSON |
+| 400 | `missing_recipient` | Direct message without `recipient.transport_id` |
+| 400 | `missing_text` | No `content.text` |
+| 400 | `missing_group_id` | `delivery.target` is `group` without `group_id` |
+| 400 | `invalid_message_id` | `message_id` is not a string of 1-128 characters |
+| 413 | `request_too_large` | Body over 10 MB |
+| 401/403 | (HMAC middleware) | Authentication failed; Joi keeps the row `unsent` |
+
+Joi's classification of the answer: 202 `queued` -> `queued`; 200 `ok` -> `sent`; 400, 413 and
+503 `kill_switch_active` -> `failed` (retrying cannot help); 401/403, every other 5xx
+(including `shutting_down` and `hmac_not_configured`) and connection errors or timeouts -> `unsent`.
+
+### Delivery states (Joi's outbox)
+
+Joi writes one `outbox` row per message before posting it (see `memory-store-schema.md`).
+In order: `unsent` (not handed to mesh yet) < `queued` (mesh accepted) < `stalled` (not sent
+after 60 s, mesh keeps trying) < `sent` (Signal accepted) < `delivered` < `read` (receipts).
+Final states: `failed` (mesh gave up for a reason retrying cannot fix: `expired`,
+`send_timeout`, `kill_switch_active`, a signal-cli error or recipient result that retrying cannot fix), `dropped` (lost with a mesh stop,
+flush or restart), `resent` (replaced by a new row after mesh's `up`).
+A row only moves forward. A `dropped` row may still move to `sent`/`delivered`/`read` (a late
+push), `failed` and `resent` never change.
 
 ### Validation Rules (Policy Engine)
 
@@ -321,6 +365,8 @@ Pushes policy config from Joi to mesh. Mesh applies in memory (no disk persisten
   },
   "bootstrap_hmac_key": "<64-char-hex>",  // Always included — mesh stores only if no key yet
   "bootstrap_challenge": "<32-char-hex>", // Nonce for mutual confirmation
+  "outage_ms": 0,                         // Joi's longest current gap in ms (see below); not part of the config hash
+  "backlog_drop_after_ms": 900000,        // 15 min threshold; not part of the config hash
   "hmac_rotation": {                      // Optional: HMAC key rotation
     "new_secret": "<64-char-hex>",
     "effective_at_ms": 1708300060000,
@@ -328,6 +374,15 @@ Pushes policy config from Joi to mesh. Mesh applies in memory (no disk persisten
   }
 }
 ```
+
+> **Outage fields:** `outage_ms` and `backlog_drop_after_ms` sit next to the config but are never
+> part of its hash (mesh removes them before hashing, so the hash stays the same on every push).
+> Mesh runs signal-cli only while Joi is alive: the first push after a start or after Joi went
+> quiet makes mesh start it. Messages that waited on Signal's server meanwhile are all delivered
+> when `outage_ms < backlog_drop_after_ms` and all dropped otherwise (judged by the envelope's
+> server receive time; messages sent after signal-cli started are delivered either way). Joi sets
+> `outage_ms` to the longest of her own unhandled downtime and mesh's current offline time, `0` if
+> none. Missing or invalid values mean "deliver all". Mesh reports the dropped counts in its `up` push (3.6).
 
 > **Bootstrap security:** The first push (when mesh has no key) is unauthenticated. UFW restricts
 > port 8444 to Joi's Nebula IP, so unauthenticated bootstrap is safe within that constraint.
@@ -367,7 +422,9 @@ Returns current config hash. Used by Joi to detect drift.
 }
 ```
 
-> Joi uses `hmac_configured: false` to detect a mesh restart and trigger a bootstrap push.
+> Joi uses `hmac_configured: false` to detect a mesh restart (or a staleness flush) and trigger a
+> bootstrap push. Joi's keep-alive thread reads this endpoint every 38 s; mesh answers it even
+> during its graceful stop.
 
 ### 3.3 Delivery Status
 
@@ -413,6 +470,87 @@ Returns all Signal groups with their member lists. Used by Joi in business mode 
 
 ---
 
+### 3.5 Delivery State Push: mesh -> joi
+
+```
+POST https://joi:8443/api/v1/message/status
+```
+
+Mesh pushes one request per state change of a message it accepted. HMAC signed like every
+mesh -> Joi call. Mesh does not push `queued` (the 202 answer is that signal).
+
+```json
+{
+  "message_id": "<id from the outbound request>",
+  "state": "stalled",              // stalled | sent | delivered | read | failed
+  "signal_timestamp": 1706918401000,  // ms; set on sent, otherwise null
+  "reason": null                   // set on failed, else null: expired | send_timeout | kill_switch_active |
+                                   // rpc_error_<code> | the recipient result types, lower case (for example unregistered_failure)
+}
+```
+
+All four keys are always present. Joi answers:
+
+| HTTP | Body | When |
+|------|------|------|
+| 200 | `{"status": "ok"}` | Applied, not applied (state would go backwards), or the `message_id` is unknown to Joi (for example after a DB reset) |
+| 400 | `{"status": "error", "error": "invalid_json"}` | Body is not a JSON object |
+| 400 | `{"status": "error", "error": "invalid_message_id"}` | `message_id` missing or not a non-empty string |
+| 400 | `{"status": "error", "error": "invalid_state"}` | `state` not one of the five above |
+
+Mesh retries a push on a timeout (5 s per attempt), 5xx, 401, 403, 408 and 429, every 10 s while
+Joi counts as alive, and gives up on it after 15 min. On any other 4xx it drops the push at once.
+That is why Joi answers 200 for everything except a malformed body. Pushes keep their order.
+
+### 3.6 Lifecycle Push: mesh -> joi
+
+```
+POST https://joi:8443/api/v1/mesh/lifecycle
+```
+
+`up`, pushed once per mesh lifetime after signal-cli is ready and the backlog burst has passed
+(4 s), and again after every pause that began with Joi going quiet:
+
+```json
+{
+  "event": "up",
+  "epoch": "<mesh epoch>",
+  "unsent": [],
+  "joi_quiet_since": 1706918000000,   // ms of mesh's last contact with Joi when this start follows a
+                                      // staleness pause in the same process; otherwise null
+  "missed": {"<conversation_id>": 3}  // inbound messages dropped from Signal's backlog per conversation
+                                      // (counts only, never content); {} if none
+}
+```
+
+Meaning: mesh's queue started empty. Joi marks mesh online, resolves its `queued`/`stalled` rows of
+another epoch and its `dropped` rows (resend rules in `execution/joi/README.md`), then sends the
+owner's "I'm back" and an "I was offline" to every conversation in `missed` that her own policy
+knows.
+
+`shutting_down`, pushed when mesh stops (SIGTERM, Signal unlinked, wrong clock):
+
+```json
+{
+  "event": "shutting_down",
+  "epoch": "<mesh epoch>",
+  "unsent": ["<message_id>", "..."],  // ids still in mesh's queue, never sent
+  "reason": "stop"                    // stop | signal_unlinked | clock_skew | signal_cli_failed
+}
+```
+
+Joi marks mesh offline and the listed rows `dropped` (a row that already reached `sent` stays).
+Reasons `signal_unlinked` and `clock_skew` mean mesh stopped for good and needs a person; every
+other reason is treated as `stop`.
+
+Joi's answers: 200 `{"status": "ok"}`; 400 `invalid_json` (body is not a JSON object), 400
+`invalid_epoch` (`up` without a non-empty string `epoch`), 400 `invalid_unsent` (`shutting_down`
+where `unsent` is not a list), 400 `invalid_event` (`event` is neither `up` nor `shutting_down`).
+Other values inside the body are ignored, never rejected. The resend pass after `up` runs in the
+background; the answer does not wait for it. Retry rules are those of 3.5.
+
+---
+
 ## Joi Endpoints (port 8443)
 
 ### Health & Admin
@@ -444,6 +582,8 @@ Called by mesh over Nebula tunnel.
 |----------|--------|------|---------|
 | `/api/v1/message/inbound` | POST | HMAC | Receive message from mesh |
 | `/api/v1/document/ingest` | POST | HMAC | Receive document for RAG ingestion |
+| `/api/v1/message/status` | POST | HMAC | Delivery state push from mesh (3.5) |
+| `/api/v1/mesh/lifecycle` | POST | HMAC | `up` / `shutting_down` push from mesh (3.6) |
 
 ---
 
@@ -452,7 +592,7 @@ Called by mesh over Nebula tunnel.
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
 | `/health` | GET | None | Health check |
-| `/api/v1/message/outbound` | POST | HMAC | Send message via Signal |
+| `/api/v1/message/outbound` | POST | HMAC | Queue a message for Signal (202 `queued`) |
 | `/api/v1/delivery/status` | GET | HMAC | Query delivery/read status |
 | `/config/sync` | POST | HMAC (or none on bootstrap) | Receive config push from Joi |
 | `/config/status` | GET | None | Return current config hash + hmac_configured |

@@ -2,6 +2,31 @@
 
 Recurring maintenance tasks for Joi and Mesh VMs.
 
+## Deploying a Code Update (Joi, then mesh)
+
+Order matters: Joi accepts both the old and the new mesh answers, mesh needs the new Joi.
+
+1. **Joi first.** On the Joi VM: pull (the repo history was rewritten once, so
+   `git fetch --prune --prune-tags` and `git reset --hard origin/main` if a plain pull complains),
+   then `sudo systemctl restart joi-api`. Check that replies still go out: send a message and see
+   the answer arrive. While mesh is still the old version, Joi's log shows the legacy `ok` answer
+   and the message goes straight to `sent`.
+2. **Then mesh.** On the mesh VM: pull, copy the unit again
+   (`sudo cp /opt/joi/execution/mesh/proxy/systemd/mesh-signal-worker.service /etc/systemd/system/`;
+   an install with a symlink skips the copy), `sudo systemctl daemon-reload`, then
+   `sudo systemctl restart mesh-signal-worker`.
+3. **Check.**
+   - Mesh log (`journalctl -u mesh-signal-worker`): "Waiting for config push from Joi", then
+     "Joi is alive: starting signal-cli" (after Joi's config push), "signal-cli ready: receiving"
+     and "signal-cli up for Joi: up pushed".
+   - Joi log (`journalctl -u joi-api`): the lifecycle `up` (`mesh_up`) and the owner's "I'm back".
+   - Send a message: Joi's log shows `queued`, then `sent`, then `delivered`.
+
+A mesh exit code 78 afterwards is a Signal unlink or a wrong clock, not a failed deploy; see
+`execution/mesh/proxy/README.md`.
+
+---
+
 ## Docker Ecosystem Update
 
 Updates Docker Engine, containerd, and plugins while preserving all volumes and data.

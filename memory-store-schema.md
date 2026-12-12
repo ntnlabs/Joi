@@ -675,6 +675,25 @@ INSERT INTO system_state (key, value) VALUES
     ('last_memory_consolidation_at', '0');
 ```
 
+**Keys the code writes** (values are strings; an empty string means unset):
+
+| Key | Value | Written by |
+|-----|-------|-----------|
+| `last_interaction_at` | epoch ms of the last inbound message | message store |
+| `last_global_tasks_date` | `YYYY-MM-DD` of the last daily global tasks run | scheduler |
+| `code_commit` | commit hash of the running code, to see an update at the next start (hash only, never a commit message) | startup |
+| `code_updated_at` | epoch ms when the commit changed since the last start | startup |
+| `mesh_offline_since` | epoch ms mesh was first seen offline; non-empty means offline (cleared when mesh is online) | mesh offline handling |
+| `mesh_offline_reason` | `stopped`, `signal_unlinked`, `clock_skew` or `unreachable` (mesh's own reason wins; unlinked, then clock_skew, sticks until mesh is online) | mesh offline handling |
+| `mesh_offline_stop_at` | epoch ms of the latest stop mesh announced; token for the keep-alive's in-sync count that ends an outage whose `up` was lost | mesh offline handling |
+| `joi_last_alive_at` | epoch ms, written by the keep-alive thread every 38 s | keep-alive |
+| `joi_clean_stop_at` | epoch ms written by Joi's shutdown; a start sees a clean stop when it is not older than `joi_last_alive_at` | shutdown |
+| `pending_back_online` | JSON `{"since": ms, "until": ms, "reason": "clean" \| "reboot" \| "crash" \| "tamper", "updated": bool}`: Joi's own downtime not yet told to the owner; later gaps merge into it (earliest `since`, latest `until`, most severe reason) | startup, keep-alive |
+| `offline_notice_epoch` | the mesh `up` epoch whose `missed` list was already handled, so one `up` sends each "I was offline" once | "I was offline" handling |
+
+The outage fields use epoch ms like every timestamp. Joi's offline state is persisted, so a restart
+during an outage keeps its start time.
+
 ---
 
 ### 12. wind_quiet_samples (Adaptive Quiet Hours Buffer)
@@ -741,11 +760,73 @@ CREATE TABLE joi_alerts (
 ```
 
 **Behavior:**
-- `code_update`: added at startup when the running commit differs from the last start
+- `code_update`: no longer added at startup; the owner now hears about an update as a fact line of her "I'm back" message (outbox kind `back_online`). Old pending rows of this kind are still delivered
 - `tamper`: added by tamper detection, which first sends the owner a plain-text message (no LLM; the send gets at most 2 s) and then stops the service; the service does not restart by itself (exit 78). If that send fails, the alert goes out after a manual restart
 - Highest priority: the scheduler delivers pending alerts right after the startup config push and then first thing every tick, ignoring quiet hours and Wind snooze and bypassing the outbound rate limit; several pending alerts become one message
 - The message is written by the conversation's model in Joi's voice, opening with her spider senses tingling, with plain text as fallback; stored in `messages` with the `[JOI-ALERT]` prefix
 - Never holds commit messages or file contents; logs record alert kinds only
+
+### 15. outbox (Messages Handed to Mesh)
+
+One row per message Joi hands to mesh, so its delivery state is known. Created with
+`CREATE TABLE IF NOT EXISTS` at startup. Rows in a final state are purged after 7 days.
+
+```sql
+CREATE TABLE outbox (
+    message_id             TEXT PRIMARY KEY,   -- Joi's id; the same id on every re-post
+    kind                   TEXT NOT NULL,      -- reply, reaction, command, wind, wakeup, reminder, note_reminder,
+                                               -- alert, tamper, back_online, offline_notice
+    conversation_id        TEXT NOT NULL,
+    conv_type              TEXT NOT NULL,      -- 'direct' or 'group'
+    recipient_id           TEXT NOT NULL,
+    recipient_transport_id TEXT NOT NULL,
+    reply_to               TEXT,
+    text                   TEXT NOT NULL,      -- exactly what was handed to mesh
+    meta                   TEXT,               -- JSON: base_text, first_created_at, resend_of, Wind scores, ...
+    state                  TEXT NOT NULL,
+    mesh_epoch             TEXT,               -- epoch from mesh's 202 answer
+    signal_timestamp       INTEGER,            -- from the sent push
+    created_at             INTEGER NOT NULL,   -- epoch ms
+    updated_at             INTEGER NOT NULL,   -- epoch ms
+    sent_handled_at        INTEGER             -- epoch ms; the "sent" actions ran (once)
+);
+CREATE INDEX idx_outbox_state ON outbox(state);
+-- Partial: Wind/wake-up rows whose "sent" actions have not run. The in-flight gate and the
+-- before-the-reply lookup read this per conversation on every tick and inbound message
+CREATE INDEX idx_outbox_unrecorded ON outbox(conversation_id)
+    WHERE sent_handled_at IS NULL AND kind IN ('wind', 'wakeup');
+-- Partial: the same for "I'm back" / "I was offline" messages
+CREATE INDEX idx_outbox_unrecorded_notice ON outbox(conversation_id)
+    WHERE sent_handled_at IS NULL AND kind IN ('back_online', 'offline_notice');
+```
+
+**States**, in order: `unsent` < `queued` < `stalled` < `sent` < `delivered` < `read`. Final:
+`failed`, `dropped`, `resent`.
+
+| State | Meaning |
+|-------|---------|
+| `unsent` | Joi could not hand it to mesh (or has not yet). The outbox re-posts it with the same id each tick for 30 minutes, then marks it `dropped`. Wind and wake-up rows are never re-posted |
+| `queued` | Mesh answered 202 |
+| `stalled` | Mesh pushed that it has not sent it after 60 s; it keeps trying |
+| `sent` | Signal accepted it (`signal_timestamp` set). A legacy mesh answer `ok` goes straight here |
+| `delivered`, `read` | Receipts |
+| `failed` | Mesh refused it, or gave up, for a reason retrying cannot fix. Final for every kind |
+| `dropped` | Lost with a mesh stop, flush or restart, or silent in flight: a `queued`/`stalled` row not updated for 20 minutes. May still move to `sent`/`delivered`/`read` if a late push arrives |
+| `resent` | Replaced by a new row (`meta.resend_of` points back) after mesh's `up` |
+
+**Rules:**
+- A row only moves forward along the order. `failed` and `resent` never change. The check is part
+  of the UPDATE statement, so concurrent pushes cannot overwrite each other.
+- The "sent" actions of `wind`, `wakeup`, `alert`, `tamper`, `back_online` and `offline_notice`
+  rows (history, Wind state, alert delivered) run once, when the row first reaches `sent`,
+  `delivered` or `read`; `sent_handled_at` is the claim. Until then nothing of that message is in
+  the history. `has_wind_in_flight()` (the Wind gate) uses the same column.
+- Resend on mesh's `up` (or a keep-alive recovery for `dropped` rows only): `reply`, `reaction`,
+  `command`, `reminder`, `note_reminder`, `alert` and `tamper` go out again as a new row, `wind`,
+  `wakeup`, `back_online` and `offline_notice` are marked `dropped` and not resent. A message
+  held less than 15 minutes (counted from the first copy, `meta.first_created_at`) goes out
+  unchanged; from 15 minutes on it gets a `[Delayed ...]` label naming the time held (not for
+  `alert`/`tamper`). A message first sent more than 72 hours ago becomes `failed`.
 
 ---
 

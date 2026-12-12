@@ -527,8 +527,11 @@
     <div class="block-body">
       <div class="kv">
         <span class="kv-key">checks</span><span class="kv-val">outbound rate limit · response cooldown per conversation</span>
+        <span class="kv-key">outbox</span><span class="kv-val">row written first (state <em>unsent</em>, own <em>message_id</em>) · mesh answers <em>202 queued</em>, or the row stays <em>unsent</em> and is re-posted with the same id · refused for good (400, 413, kill switch) → <em>failed</em></span>
         <span class="kv-key">endpoint</span><span class="kv-val">POST mesh /api/v1/message/outbound · HMAC signed</span>
-        <span class="kv-key">stores</span><span class="kv-val">outbound message to memory</span>
+        <span class="kv-key">delivery</span><span class="kv-val">mesh pushes <em>stalled</em> · <em>sent</em> · <em>delivered</em> · <em>read</em> · <em>failed</em> to /api/v1/message/status; lost with a mesh stop → <em>dropped</em>, resent once on mesh's "up" (with a delay label past 15 min)</span>
+        <span class="kv-key">stores</span><span class="kv-val">reply stored to memory at hand-over · Wind, wake-up, alert and "I'm back" messages only once <em>sent</em></span>
+        <span class="kv-key">mesh offline</span><span class="kv-val">Wind, reminders and alerts wait · replies are still posted and held by the outbox</span>
       </div>
     </div>
   </div>
