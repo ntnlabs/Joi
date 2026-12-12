@@ -294,8 +294,9 @@ cycle, it counts a miss; after `MESH_CONFIG_STALENESS_CHECKS` consecutive
 misses (default **2**, ~120 s) it clears the HMAC key and returns to the
 waiting state. Joi's next config push restores it.
 
-> **Known gap:** an idle Joi contacts mesh only every ~10 minutes, so the
-> watchdog can clear the key during quiet periods. See
+> **Known gap (fixed on `main` after v2.0):** an idle Joi contacted mesh only
+> every ~10 minutes, so the watchdog could clear the key during quiet periods.
+> A keep-alive every 38 s now closes it. See
 > [Known Gaps](#known-gaps-in-v20).
 
 ---
@@ -627,12 +628,17 @@ Recorded so v3 can address them deliberately:
 1. **Config-sync cadence vs. mesh staleness watchdog.** Joi contacts mesh every
    ~10 minutes when idle; mesh clears the HMAC key after ~2 minutes without
    contact. During quiet periods mesh can lose the key until the next sync.
+   **Fixed on `main` after v2.0:** a dedicated keep-alive thread reads mesh's
+   `/config/status` every 38 s and force-pushes the config when mesh lost its key.
 2. **Unlinked Signal device is not detected at runtime.** Mesh's health check
    only verifies that signal-cli answers RPC calls. An unlinked device still
    answers, so `/health` reports healthy while nothing is delivered. At
    startup the condition is logged only as a warning.
 3. **Failed proactive sends are silent.** See `wind-architecture-v2.md`,
    "Known v1 gaps".
+   **Fixed on `main` after v2.0:** Wind and wake-up messages go through the
+   outbox and are recorded only once mesh reports them `sent`; a send that
+   fails is visible as `failed`/`dropped` and records nothing.
 4. **Failed HMAC rotations retry daily, not hourly.** The rotator supports an
    hourly retry interval, but it is only consulted from the once-per-day
    global tasks.

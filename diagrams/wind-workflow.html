@@ -337,6 +337,8 @@
           <li><span class="gate-n">7</span><span class="gate-l">unanswered</span><span class="gate-d">unanswered proactive streak &lt; <em>2</em> — stops spamming ignored conversations</span></li>
           <li><span class="gate-n">8</span><span class="gate-l">silence</span><span class="gate-d">≥ <em>30 min</em> since last user message (or <em>1 h</em> for active/hot conversations)</span></li>
           <li><span class="gate-n">9</span><span class="gate-l">not typing</span><span class="gate-d">no typing indicator received in past 60 s</span></li>
+          <li><span class="gate-n">10</span><span class="gate-l">mesh online</span><span class="gate-d">tested first, before gates 1-9: while mesh is offline (<em>mesh_offline</em>) no impulse check runs and nothing is generated</span></li>
+          <li><span class="gate-n">11</span><span class="gate-l">not in flight</span><span class="gate-d">tested second: the last Wind / wake-up message is still queued or stalled at mesh, or sent but not recorded yet (<em>in_flight</em>, up to 20 min)</span></li>
         </ul>
       </div>
     </div>
@@ -441,13 +443,15 @@
 
   <!-- SEND -->
   <div class="block c-send">
-    <div class="block-title">Send + Record <span class="tag t-always">always on generation success</span></div>
+    <div class="block-title">Send + Record <span class="tag t-always">send on generation success · record once mesh reports sent</span></div>
     <div class="block-body">
       <div class="kv">
-        <span class="kv-key">send</span><span class="kv-val"><em>_send_to_mesh()</em> → Signal via Mesh VM</span>
+        <span class="kv-key">send</span><span class="kv-val"><em>_send_to_mesh()</em> → outbox row (kind wind / wakeup) → mesh answers <em>queued</em>; an unreachable or not accepting mesh makes it <em>dropped</em> (refused for good: <em>failed</em>); it is never retried and records nothing</span>
+        <span class="kv-key">recorded at sent</span><span class="kv-val">everything below runs once, when mesh pushes <em>sent</em> (a <em>delivered</em> or <em>read</em> receipt, or a late <em>sent</em> after <em>dropped</em>, counts too; a legacy mesh answer "ok" counts at once)</span>
         <span class="kv-key">store</span><span class="kv-val">message written to <em>memory</em> table with outbound role</span>
         <span class="kv-key">state update</span><span class="kv-val">proactive_fire_times[] appended · unanswered_proactive_count++ · last_proactive_sent_at updated</span>
         <span class="kv-key">topic update</span><span class="kv-val">status → <em>awaiting_response</em> · sent_message_id stored for reply matching</span>
+        <span class="kv-key">in flight</span><span class="kv-val">until then the in-flight gate skips the conversation; a user message arriving first records the sent message before it is handled</span>
         <span class="kv-key">log</span><span class="kv-val">decision='send' written to wind_decision_log with impulse_score and topic</span>
       </div>
     </div>

@@ -108,6 +108,49 @@ Response:
 
 Messages are tracked for 24 hours (configurable via `DeliveryTracker` TTL).
 
+## Outbound Queue and Delivery States
+
+`POST /api/v1/message/outbound` does not send inline: it queues the message in memory and answers
+`202 {"status": "queued", "data": {"message_id", "epoch"}}`. One background sender hands messages to
+signal-cli one at a time (retry delays 5, 10, 20, 30, 30, ... s). A repeated `message_id`
+(seen in the last 24 h) is acknowledged but not queued again. Full contract: `api-contracts.md`.
+
+Mesh pushes every state change to Joi (`POST /api/v1/message/status`: `stalled` after 60 s,
+`sent`, `delivered`, `read`, `failed`) and two lifecycle events (`POST /api/v1/mesh/lifecycle`:
+`up`, `shutting_down`). Pushes run in order, are retried every 10 s only while Joi counts as alive
+(contact within the last 2 watchdog cycles), and are given up after 15 min or at once when Joi
+answers a 4xx other than 401/403/408/429. A message mesh cannot send is given up 15 min after it was
+queued (`failed`, reason `expired`); one whose outcome is unknown is tried once more at most.
+
+Everything in the queue and notifier is in memory: mesh stays stateless. When Joi goes quiet (2
+missed watchdog cycles) mesh clears the key, empties the queue and notifier, stops signal-cli and
+starts a new epoch; Joi's next config push starts signal-cli again and mesh sends `up`.
+
+### Graceful stop (SIGTERM)
+
+`systemctl stop` / `restart`: mesh refuses new outbound (`503 shutting_down`) but keeps receiving
+and forwarding inbound messages, flushes the queue for at most 20 s, tells Joi which ids were not
+sent and why (`shutting_down`, at most 10 s), closes signal-cli gracefully (15 s) and exits. The
+unit uses `KillMode=mixed` and `TimeoutStopSec=60`, so signal-cli is never killed before its
+15 s. Do not `kill -9` the worker.
+
+### Exit code 78: mesh stopped itself and stays stopped
+
+The unit has `RestartPreventExitStatus=78`, so systemd does not restart mesh after 78. Two causes,
+told apart by the CRITICAL line in `journalctl -u mesh-signal-worker`:
+
+| CRITICAL line | Cause | Fix |
+|---------------|-------|-----|
+| `Signal device unlinked; re-link required (sysprep/mesh/stage2.md section 7)` | Signal removed the linked device (signal-cli reports the account as missing; mesh confirms with `listAccounts` before stopping) | Re-link as in `sysprep/mesh/stage2.md` section 7, then `systemctl start mesh-signal-worker` |
+| `Mesh clock is off by more than 5 minutes; check NTP` | Two messages in a row were more than 5 minutes off Signal's delivery time | Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker` |
+
+In both cases mesh first tells Joi (`shutting_down` with reason `signal_unlinked` or
+`clock_skew`), so Joi logs an ERROR, goes offline and holds her outbound work. After a re-link the
+new device gets no old messages, nobody is notified. Joi's own exit 78 (tamper stop, DB error) is a
+different thing and unchanged; see Joi's README.
+
+An exit code 1 after "signal-cli did not start" is normal: systemd starts mesh fresh.
+
 ## Test Send (disabled by default)
 
 Enable explicitly:
@@ -175,6 +218,13 @@ This is the recommended mode for production on mesh VM.
 sudo cp systemd/mesh-signal-worker.service /etc/systemd/system/
 sudo cp systemd/mesh-signal-worker.env.example /etc/default/mesh-signal-worker
 ```
+
+`sysprep/mesh/setup.sh` installs the unit as a symlink into the checkout, so a `git pull` changes
+it and only `sudo systemctl daemon-reload` is needed. An install that copied the unit with `cp`
+must copy it again (`sudo cp systemd/mesh-signal-worker.service /etc/systemd/system/`) and run
+`sudo systemctl daemon-reload`, or it keeps the old stop behaviour (no `KillMode=mixed`,
+`TimeoutStopSec=60`, `RestartPreventExitStatus=78`). Check with
+`systemctl show mesh-signal-worker -p KillMode -p TimeoutStopUSec -p RestartPreventExitStatus`.
 
 2. Edit account and HMAC secret:
 

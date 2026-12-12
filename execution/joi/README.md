@@ -287,6 +287,108 @@ curl -X POST http://localhost:8443/api/v1/message/inbound \
   }'
 ```
 
+## Mesh Delivery, Offline Behaviour and "I'm Back"
+
+Contracts: `api-contracts.md` (sections 2, 3.5, 3.6). Tables and state keys: `memory-store-schema.md`.
+
+### Delivery states
+
+Every message Joi hands to mesh gets an `outbox` row. Mesh answers 202 `queued` at once and pushes
+the rest to `/api/v1/message/status`: `stalled` (not sent after 60 s), `sent`, `delivered`,
+`read`, `failed`. Wind, wake-up, alert and "I'm back" messages are recorded (history, Wind state,
+alert delivered) only once they reach `sent`; Wind therefore never records a message that did
+not go out. The scheduler re-posts `unsent` rows with the same id each tick for 30 minutes (mesh
+ignores a duplicate id); a `queued`/`stalled` row with no news for 20 minutes counts as lost.
+
+When mesh stops or restarts, it says which messages it never sent (`shutting_down`), and says `up`
+when it is back. Joi then resends what was lost, once: replies, reactions, commands, reminders,
+note reminders and alerts. Wind and wake-up messages are dropped. A message held less than 15
+minutes goes out unchanged; from 15 minutes on it carries a label such as
+`[Delayed 3 hours: this was on its way when Joi went offline]`, and reminders
+`[Delayed 3 hours: Joi's reminder for 09:30, held up while she was offline]`. Alerts are never
+labelled. A message first sent more than 72 hours ago is marked failed instead. Resends are not
+stored in the conversation history.
+
+### Keep-alive and offline state
+
+A keep-alive thread reads mesh's `/config/status` every 38 s (not a divisor of mesh's 60 s check,
+and not tied to the scheduler, which an LLM generation can block for minutes). It force-pushes
+the config when mesh lost its key, and writes `joi_last_alive_at`.
+
+Joi counts mesh as offline when it announces `shutting_down` (reason `stop`, `signal_unlinked`,
+`clock_skew` or `signal_cli_failed`) or after 2 missed keep-alives (about 76 s). Online again
+on mesh's `up`, or on a keep-alive success after an "unreachable" outage (also after a stop whose
+`up` was lost, once 4 keep-alives in a row saw mesh in sync). The state is stored, so it survives a
+Joi restart.
+
+While mesh is offline:
+- Wind and wake-ups skip (`mesh_offline` in the Wind decision log); nothing is generated or sent.
+- Reminders, note reminders and alerts wait and go out once mesh is back.
+- Internal work (such as Wind's topic mining) keeps running.
+- Unsent rows are not re-posted.
+
+A `signal_unlinked` or `clock_skew` stop is logged by Joi as an ERROR and needs a person on the mesh
+VM (see `execution/mesh/proxy/README.md`).
+
+### Why she was down
+
+At each start Joi classifies the gap since `joi_last_alive_at`: updated (code commit changed),
+tamper stop, machine rebooted (boot time after the last-alive time), clean restart (her shutdown
+wrote `joi_clean_stop_at`), or crash/power cut (none of those). A gap longer than 76 s between two
+keep-alive writes without a restart (a frozen or suspended VM) counts as a crash. The result is
+kept in `pending_back_online` until the owner has been told.
+
+### "I'm back" and "I was offline"
+
+- The owner gets one message on every Joi start, in Joi's own words, once mesh is ready (after
+  its `up`, after the held messages). It replaces the old code-update alert. The tamper alert is
+  separate and unchanged.
+- It is short after a clean restart under 15 minutes without an update, and curious after
+  anything else (15 minutes or more, an update, a reboot, a crash, a tamper stop, or a Signal
+  outage). The text is generated with that conversation's normal context plus short fact lines
+  ("you were updated", "you were switched off for a while", "the computer you live on was
+  restarted", "you were switched off unexpectedly", "your Signal app was down; you couldn't send
+  or receive") and the span. No git or repo text goes into the prompt.
+- Everyone in the `missed` list of mesh's `up` (their messages were dropped while signal-cli was
+  stopped) gets a short "I was offline". Nobody else hears anything. It ignores quiet hours and
+  snooze and is stored in that conversation's history as her message only once sent; a dropped
+  one is not resent. Fallbacks when generation fails: "I'm back." and "I was offline for a while
+  and couldn't read messages. I'm back now."
+
+### Tunable instructions: `_back_online.txt`
+
+The instructions for the three messages live in `/var/lib/joi/prompts/_back_online.txt` (the
+prompts directory root, `JOI_PROMPTS_DIR`). The file is optional; a missing file, section or
+empty section keeps the built-in default. A line `[owner_short]`, `[owner_curious]` or
+`[others_offline]` starts a section, lines starting with `#` are comments, unknown sections are
+ignored (with a warning):
+
+```
+# Joi's "I'm back" instructions
+[owner_short]
+You were just switched on again. Say a short hello that you're back.
+
+[owner_curious]
+You were away for a while and are back now. You might want to ask why, or what changed.
+
+[others_offline]
+You were offline for a while and could not read or answer messages. Tell them briefly that you were offline and are back.
+```
+
+The values shown are the built-in defaults. The file is fingerprinted like the other prompt files:
+creating or editing it while Joi runs trips the tamper stop (exit code 78, no automatic restart),
+and the change counts after the restart. Edit it with Joi stopped, or expect that stop.
+
+### Exit code 78
+
+Joi's own exit 78 (tamper stop, or a database error where a half-written record must not go
+unnoticed) is unchanged: the unit does not restart her, a person starts her. Mesh uses 78 too, for
+different reasons (Signal unlinked, wrong clock); see the mesh README.
+
+### Deploying this
+
+Joi first, then mesh: see "Deploying a Code Update" in `sysprep/maintenance.md`.
+
 ## Architecture
 
 ```

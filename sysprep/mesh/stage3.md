@@ -61,6 +61,13 @@ cp /opt/joi/execution/mesh/proxy/systemd/mesh-signal-worker.service /etc/systemd
 systemctl daemon-reload
 ```
 
+Run both lines again after every update that changes the unit (an install made by `setup.sh` has a
+symlink instead and only needs `systemctl daemon-reload`). The unit carries `KillMode=mixed`,
+`TimeoutStopSec=60` (mesh flushes its queue and closes signal-cli gracefully on a stop) and
+`RestartPreventExitStatus=78`: exit 78 means Signal unlinked the device (re-link per
+`stage2.md` section 7) or mesh's clock is wrong (fix NTP); either way `systemctl start` after the
+fix. See `execution/mesh/proxy/README.md`.
+
 ## 3. Configure Mesh Environment File
 
 Review `/etc/default/mesh-signal-worker` and set the host-specific values (Signal account, Joi endpoint, etc.).
