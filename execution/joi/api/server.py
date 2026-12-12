@@ -41,7 +41,7 @@ from hmac_auth import (
 from policy_manager import PolicyManager
 from hmac_rotator import HMACRotator
 from message_queue import MessageQueue, OutboundRateLimiter
-from scheduler import Scheduler
+from scheduler import Scheduler, _DB_ERRORS
 from group_cache import GroupMembershipCache
 import admin_routes
 
@@ -1573,11 +1573,19 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
     """Why Joi was down since her last-alive time: tamper, reboot, clean or crash (first that fits).
 
     Run once at startup, before the keep-alive writes a new last-alive time. Stores the result as
-    pending_back_online, merged with one not handled yet (_record_downtime). None on the first start.
+    pending_back_online, merged with one not handled yet (_record_downtime). No last-alive time
+    yet: None on a genuine first start; after a code update (the first start with this code), a
+    record of no length (clean, updated), so the owner still hears of the update.
     """
     last_alive = _state_int("joi_last_alive_at")
     if last_alive is None:
-        return None
+        if not updated:
+            return None
+        result, merged = _record_downtime(now_ms, now_ms, "clean", True)
+        logger.info("Joi was updated (no last-alive time yet)", extra={
+            "reason": result["reason"], "updated": True, "merged": merged, "action": "joi_downtime",
+        })
+        return result
     clean_stop = _state_int("joi_clean_stop_at")
     boot = _boot_time_ms()  # unreadable: the reboot case is skipped, not guessed
     if memory.has_alert_since("tamper", last_alive - TAMPER_DOWNTIME_MARGIN_MS):
@@ -1653,6 +1661,16 @@ _SIGNAL_DOWN_FACT = "your Signal app was down; you couldn't send or receive"
 _back_online_lock = threading.Lock()  # one owner message at a time: the up hook and the keep-alive may both try
 _offline_notice_lock = threading.Lock()  # "was this up's missed handled" is read and written in one step
 _last_mesh_outage: Optional[Tuple[int, int]] = None  # (since, until) of the latest mesh outage seen ending
+_owner_told_at: Optional[int] = None  # when an owner message was last handed over (ms; this process)
+
+
+def _back_online_db_failure(exc: BaseException) -> None:
+    """A DB error while sending Joi's back-online messages: stop (exit 78), like the sent actions."""
+    logger.critical("DB error in the back-online messages - SHUTTING DOWN", extra={
+        "error_type": type(exc).__name__, "action": "back_online_db_fail",
+    })
+    time.sleep(1)
+    os._exit(78)
 
 
 def _back_online_instructions() -> Dict[str, str]:
@@ -1697,14 +1715,21 @@ def _back_online_instructions() -> Dict[str, str]:
     return instructions
 
 
-def _take_pending_back_online() -> Optional[dict]:
-    """Read and clear pending_back_online in one step; None if there is none."""
+def _take_pending_back_online(keep_long_gap: bool = False) -> Optional[dict]:
+    """Read and clear pending_back_online in one step; None if there is none.
+
+    keep_long_gap: a record of MESH_PAUSE_AFTER_MS or more stays where it is (None is returned):
+    mesh paused signal-cli for it, so its "up" brings the message, after the held ones.
+    """
     with _pending_lock:
         raw = memory.get_state("pending_back_online")
         if not raw:
             return None
+        record = json.loads(raw)
+        if keep_long_gap and record["until"] - record["since"] >= MESH_PAUSE_AFTER_MS:
+            return None
         memory.set_state("pending_back_online", "")
-    return json.loads(raw)
+    return record
 
 
 def on_mesh_online(info: dict) -> None:
@@ -1716,40 +1741,59 @@ def on_mesh_online(info: dict) -> None:
     keep-alive recovery) and resend_ok (False when the pass ended early on an error: the messages
     still go out). It can run more than once for one outage (an "up" retry, a keep-alive
     recovery): the owner's message follows a pending downtime once, the missed of an "up" once.
+    A keep-alive recovery leaves a downtime of MESH_PAUSE_AFTER_MS or more to mesh's "up" (the
+    keep-alive's 4-ping fallback is the backstop). A DB error stops Joi (exit 78).
     """
     global _last_mesh_outage
-    if info.get("resend_ok") is False:
-        logger.warning("Resend pass incomplete: back-online messages go out anyway", extra={
-            "action": "back_online_resend_incomplete",
-        })
-    online_at = info["online_at"]
-    if info.get("offline_since") is not None:
-        _last_mesh_outage = (info["offline_since"], online_at)
-    owner_id = policy_manager.get_owner_id()
-    missed = _missed_to_notify(info, owner_id)
-    signal_span = None
-    if owner_id and owner_id in missed:
-        # The owner's waiting messages were dropped: Signal was down for her (no technical reason)
-        since = info.get("offline_since")
-        if since is None and _last_mesh_outage is not None and online_at - _last_mesh_outage[1] <= MESH_UP_AFTER_RECOVERY_MS:
-            since = _last_mesh_outage[0]  # the keep-alive recovery just before this "up"
-        if since is None:
-            since = info.get("joi_quiet_since")
-        signal_span = (since, online_at)
     try:
-        _send_owner_back_online("up" if info.get("epoch") else "keepalive_recovery", signal_span)
-    except Exception as exc:
-        logger.error("Owner back-online message failed", extra={
-            "error_type": type(exc).__name__, "action": "back_online_failed",
+        if info.get("resend_ok") is False:
+            logger.warning("Resend pass incomplete: back-online messages go out anyway", extra={
+                "action": "back_online_resend_incomplete",
+            })
+        online_at = info["online_at"]
+        if info.get("offline_since") is not None:
+            _last_mesh_outage = (info["offline_since"], online_at)
+        owner_id = policy_manager.get_owner_id()
+        missed = _missed_to_notify(info, owner_id)
+        signal = None
+        if owner_id and owner_id in missed:
+            # The owner's waiting messages were dropped. mesh_since: when Joi saw mesh go offline
+            # (None if she did not); joi_quiet_since: when mesh last heard from her
+            mesh_since = info.get("offline_since")
+            if (mesh_since is None and _last_mesh_outage is not None
+                    and online_at - _last_mesh_outage[1] <= MESH_UP_AFTER_RECOVERY_MS):
+                mesh_since = _last_mesh_outage[0]  # the keep-alive recovery just before this "up"
+            signal = (mesh_since, info.get("joi_quiet_since"), online_at)
+        try:
+            _send_owner_back_online("up" if info.get("epoch") else "keepalive_recovery", signal,
+                                    keep_long_gap=not info.get("epoch"))
+        except _DB_ERRORS:
+            raise
+        except Exception as exc:
+            logger.error("Owner back-online message failed", extra={
+                "error_type": type(exc).__name__, "action": "back_online_failed",
+            })
+        others = [cid for cid in missed if cid != owner_id]
+        if not others:
+            return
+        instruction = _back_online_instructions()["others_offline"]
+        handed = failed = 0
+        for cid in others:  # one failing notice never stops the others
+            try:
+                if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id):
+                    handed += 1
+            except _DB_ERRORS:
+                raise
+            except Exception as exc:
+                failed += 1
+                logger.error("Offline notice failed", extra={
+                    "error_type": type(exc).__name__, "action": "back_online_notice_failed",
+                })
+        logger.info("Offline notices handed to mesh", extra={
+            "conversations": len(others), "handed": handed, "failed": failed, "action": "back_online_notice",
         })
-    others = [cid for cid in missed if cid != owner_id]
-    if not others:
-        return
-    instruction = _back_online_instructions()["others_offline"]
-    handed = sum(1 for cid in others if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id))
-    logger.info("Offline notices handed to mesh", extra={
-        "conversations": len(others), "handed": handed, "action": "back_online_notice",
-    })
+    except _DB_ERRORS as exc:
+        _back_online_db_failure(exc)
 
 
 def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
@@ -1779,22 +1823,42 @@ def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
     return keep
 
 
-def _send_owner_back_online(source: str, signal_span: Optional[Tuple[Optional[int], int]] = None) -> None:
+def _send_owner_back_online(source: str, signal: Optional[Tuple[Optional[int], Optional[int], int]] = None,
+                            keep_long_gap: bool = False) -> None:
     """The owner's one message for a pending downtime of Joi's and/or a Signal outage that dropped
-    her waiting messages (signal_span: (since or None, until)).
+    her waiting messages (signal: (mesh_since, joi_quiet_since, until); see on_mesh_online).
 
     One at a time: the up hook and the keep-alive may both try, the second one skips. The pending
     record is taken (cleared) first, so no later trigger and no config push counts that gap again;
-    an error before the hand-off puts it back for the next try. Short after a clean restart under
-    15 min (not updated, Signal fine), else curious. No owner configured: the record is cleared.
+    an error before the hand-off (other than a DB error, which stops Joi) puts it back for the
+    next try. keep_long_gap: see _take_pending_back_online.
+    The Signal line joins a downtime record only when mesh went offline before Joi did (otherwise
+    her own downtime dropped the messages and its line covers it). Alone, it goes out only when
+    the owner was not told since the outage began. Short after a clean restart under 15 min (not
+    updated, Signal fine), else curious. No owner configured: the record is cleared.
     """
+    global _owner_told_at
     if not _back_online_lock.acquire(blocking=False):
         logger.info("Owner back-online message already under way", extra={
             "source": source, "action": "back_online_busy",
         })
         return
     try:
-        record = _take_pending_back_online()
+        record = _take_pending_back_online(keep_long_gap)
+        signal_span: Optional[Tuple[int, int]] = None
+        if signal is not None:
+            mesh_since, quiet_since, until = signal
+            if record is not None:
+                if mesh_since is not None and mesh_since < record["since"]:
+                    signal_span = (mesh_since, until)
+            else:
+                since = mesh_since if mesh_since is not None else quiet_since
+                if since is not None and (_owner_told_at is None or _owner_told_at < since):
+                    signal_span = (since, until)
+                else:  # "this one message covers it": she heard from Joi after the outage began
+                    logger.info("Owner already told since this outage began: no Signal message", extra={
+                        "source": source, "action": "back_online_already_told",
+                    })
         if record is None and signal_span is None:
             return
         owner_id = policy_manager.get_owner_id()
@@ -1808,7 +1872,7 @@ def _send_owner_back_online(source: str, signal_span: Optional[Tuple[Optional[in
             now = datetime.fromtimestamp(_now_ms() / 1000, timezone.utc)
 
             def with_span(fact: str, since: Optional[int], until: int) -> str:
-                if since is None:
+                if since is None or until <= since:  # no span known (or none: an update's first start)
                     return fact
                 return f"{fact} ({_when_label(since, until, tz, now)}, {duration_label(until - since)})"
 
@@ -1827,10 +1891,15 @@ def _send_owner_back_online(source: str, signal_span: Optional[Tuple[Optional[in
             style = "owner_short" if short else "owner_curious"
             handed = _send_back_online_message(owner_id, "back_online", _back_online_instructions()[style], facts,
                                                owner_id)
-        except BaseException:
-            if record is not None:  # not handed over: the next trigger tries again
+        except _DB_ERRORS:
+            raise  # Joi stops: no write to a failing store
+        except Exception:
+            # Raised before _send_to_mesh returned (it never raises after): the next trigger tries again
+            if record is not None:
                 _record_downtime(record["since"], record["until"], record["reason"], record["updated"])
             raise
+        if handed:
+            _owner_told_at = _now_ms()
         logger.log(logging.INFO if handed else logging.WARNING,
                    "Owner back-online message handed to mesh" if handed
                    else "Owner back-online message refused by mesh, not retried", extra={
@@ -1847,6 +1916,8 @@ def _start_owner_back_online(source: str) -> None:
     def run() -> None:
         try:
             _send_owner_back_online(source)
+        except _DB_ERRORS as exc:
+            _back_online_db_failure(exc)
         except Exception as exc:
             logger.error("Owner back-online message failed", extra={
                 "error_type": type(exc).__name__, "action": "back_online_failed",
@@ -1863,14 +1934,25 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
     the plain fallback goes out. Translated like Wind (a failed translation stops Joi). Ignores
     quiet hours and snooze. History gets it only once sent (the scheduler's sent actions; a legacy
     mesh's "ok" is queued for them here). Never logs the text.
+    A DB error stops Joi (exit 78; in the queue worker, whose errors come back without their
+    type). Nothing raises after _send_to_mesh returned, except a DB error.
     """
+    def generate(_msg) -> Optional[str]:
+        try:
+            return _generate_back_online_message(conversation_id, instruction, facts)
+        except _DB_ERRORS as exc:
+            _back_online_db_failure(exc)
+            return None
+
     try:
         text = message_queue.enqueue(
             message_id=f"{kind}-{uuid.uuid4().hex[:12]}",
-            handler=lambda _msg: _generate_back_online_message(conversation_id, instruction, facts),
+            handler=generate,
             is_owner=False,
             timeout=600.0,
         )
+    except _DB_ERRORS:
+        raise
     except Exception as exc:
         logger.warning("Back-online: generation did not run", extra={
             "kind": kind, "error_type": type(exc).__name__, "action": "back_online_generate_failed",
@@ -1902,10 +1984,18 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
         meta={"original_en": original_en},
         message_id=message_id,
     )
-    if handed and scheduler is not None:
-        row = memory.get_outbox(message_id)
-        if row is not None and row["state"] in ("sent", "delivered", "read"):
-            scheduler.on_outbox_state(row, row["state"])  # a legacy mesh answers "ok" once sent
+    try:
+        if handed and scheduler is not None:
+            row = memory.get_outbox(message_id)
+            if row is not None and row["state"] in ("sent", "delivered", "read"):
+                scheduler.on_outbox_state(row, row["state"])  # a legacy mesh answers "ok" once sent
+    except _DB_ERRORS:
+        raise
+    except Exception as exc:  # handed over already: never a reason to send again
+        logger.error("Back-online: sent message not queued for history", extra={
+            "kind": kind, "message_id": message_id, "error_type": type(exc).__name__,
+            "action": "back_online_record_failed",
+        })
     return handed
 
 
@@ -2030,6 +2120,8 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
                 if gap["until"] - gap["since"] < MESH_PAUSE_AFTER_MS or back_checks >= MESH_BACK_WITHOUT_UP_CHECKS:
                     back_checks, back_pending = 0, None
                     _start_owner_back_online("keepalive")
+        except _DB_ERRORS as exc:
+            _back_online_db_failure(exc)
         except Exception as exc:
             logger.error("Keep-alive: owner back-online message not started", extra={
                 "error_type": type(exc).__name__, "action": "back_online_start_failed",
