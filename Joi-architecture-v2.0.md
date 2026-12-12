@@ -646,7 +646,8 @@ Recorded so v3 can address them deliberately:
    scheduler hands generation to the message queue and waits for the result
    (600 s timeout, extended by heartbeats). Meanwhile no other scheduler work
    runs: tamper detection, other reminders, config sync with mesh. Long
-   generations therefore also delay mesh contact (gap 1), and under load the
+   generations therefore also delay mesh contact (gap 1; that part is now
+   covered by the independent keep-alive thread), and under load the
    scheduler can be frozen most of the time.
 
 ---

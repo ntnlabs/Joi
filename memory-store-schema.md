@@ -826,7 +826,7 @@ CREATE INDEX idx_outbox_unrecorded_notice ON outbox(conversation_id)
   `wakeup`, `back_online` and `offline_notice` are marked `dropped` and not resent. A message
   held less than 15 minutes (counted from the first copy, `meta.first_created_at`) goes out
   unchanged; from 15 minutes on it gets a `[Delayed ...]` label naming the time held (not for
-  `alert`/`tamper`). A message first sent more than 72 hours ago becomes `failed`.
+  `alert`/`tamper`). A message first sent more than 72 hours ago becomes `failed`; this check runs before the kind check, so `wind`, `wakeup`, `back_online` and `offline_notice` rows also become `failed` (not `dropped`) past 72 hours.
 
 ---
 
