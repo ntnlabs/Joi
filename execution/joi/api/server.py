@@ -41,7 +41,7 @@ from hmac_auth import (
 from policy_manager import PolicyManager
 from hmac_rotator import HMACRotator
 from message_queue import MessageQueue, OutboundRateLimiter
-from scheduler import Scheduler, _DB_ERRORS
+from scheduler import Scheduler, _DB_ERRORS, delay_label
 from group_cache import GroupMembershipCache
 import admin_routes
 
@@ -69,7 +69,7 @@ from ingestion import run_auto_ingestion, INGESTION_DIR
 from llm import OllamaClient
 from memory import MemoryConsolidator, MemoryStore
 from memory.pinning import MAX_CORE_FACTS  # import here so a bad JOI_MAX_PINNED_FACTS fails at startup
-from memory.store import _when_label, ago_label, duration_label
+from memory.store import _when_label, ago_label, db_shutdown_begun, duration_label, handle_db_error
 
 # Import Wind module (path already set above)
 from wind import WindOrchestrator, WindConfig
@@ -1405,6 +1405,12 @@ def _check_code_update() -> bool:
 _keepalive_stop = threading.Event()
 _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
+# A clean stop waits this long for a keep-alive iteration under way (a 5 s ping, a 10 s config push)
+# before the store closes. Clean-stop budget, under the joi-api unit's TimeoutStopSec (systemd's
+# default 90 s): uvicorn's GRACEFUL_SHUTDOWN_SECONDS (60) + this (10) + the scheduler's and the
+# message queue's joins (5 s each) = 80 s.
+KEEPALIVE_JOIN_SECONDS = 10
+GRACEFUL_SHUTDOWN_SECONDS = 60  # uvicorn: in-flight requests (an LLM reply) get this long on a stop
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
 # A longer gap between two last-alive writes means the VM was frozen or suspended (no restart):
 # the gap counts as Joi's downtime, like one a start classifies
@@ -1418,7 +1424,7 @@ _MESH_STICKY_REASONS = ("signal_unlinked", "clock_skew")
 _MESH_ANNOUNCED_REASONS = ("stopped",) + _MESH_STICKY_REASONS
 # Sent with every config push: an outage this long or longer makes mesh drop every inbound message
 # that waited on Signal's server while signal-cli was stopped (shorter: all are delivered). The same
-# 15-minute short-outage threshold as RESEND_LABEL_AFTER_MINUTES.
+# 15-minute short-outage threshold as the delay labels (scheduler.DELAY_LABEL_AFTER_MINUTES).
 BACKLOG_DROP_AFTER_MS = 15 * 60 * 1000
 _DOWNTIME_SEVERITY = ("clean", "reboot", "crash", "tamper")  # merged gaps keep the most severe
 TAMPER_DOWNTIME_MARGIN_MS = 60_000  # a tamper alert this long before the last-alive time still counts
@@ -1664,15 +1670,6 @@ _last_mesh_outage: Optional[Tuple[int, int]] = None  # (since, until) of the lat
 _owner_told_at: Optional[int] = None  # when an owner message was last handed over (ms; this process)
 
 
-def _back_online_db_failure(exc: BaseException) -> None:
-    """A DB error while sending Joi's back-online messages: stop (exit 78), like the sent actions."""
-    logger.critical("DB error in the back-online messages - SHUTTING DOWN", extra={
-        "error_type": type(exc).__name__, "action": "back_online_db_fail",
-    })
-    time.sleep(1)
-    os._exit(78)
-
-
 def _back_online_instructions() -> Dict[str, str]:
     """The three instructions: <prompts dir>/_back_online.txt over the built-in defaults.
 
@@ -1742,7 +1739,9 @@ def on_mesh_online(info: dict) -> None:
     still go out). It can run more than once for one outage (an "up" retry, a keep-alive
     recovery): the owner's message follows a pending downtime once, the missed of an "up" once.
     A keep-alive recovery leaves a downtime of MESH_PAUSE_AFTER_MS or more to mesh's "up" (the
-    keep-alive's 4-ping fallback is the backstop). A DB error stops Joi (exit 78).
+    keep-alive's 4-ping fallback is the backstop). An "I was offline" is skipped for a
+    conversation that went on since online_at (she already answered there). A DB error stops Joi
+    (handle_db_error, exit 78).
     """
     global _last_mesh_outage
     try:
@@ -1780,7 +1779,8 @@ def on_mesh_online(info: dict) -> None:
         handed = failed = 0
         for cid in others:  # one failing notice never stops the others
             try:
-                if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id):
+                if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id,
+                                             skip_if_traffic_since=online_at):
                     handed += 1
             except _DB_ERRORS:
                 raise
@@ -1793,7 +1793,7 @@ def on_mesh_online(info: dict) -> None:
             "conversations": len(others), "handed": handed, "failed": failed, "action": "back_online_notice",
         })
     except _DB_ERRORS as exc:
-        _back_online_db_failure(exc)
+        handle_db_error(exc, "back_online_db_fail")
 
 
 def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
@@ -1917,7 +1917,7 @@ def _start_owner_back_online(source: str) -> None:
         try:
             _send_owner_back_online(source)
         except _DB_ERRORS as exc:
-            _back_online_db_failure(exc)
+            handle_db_error(exc, "back_online_db_fail")
         except Exception as exc:
             logger.error("Owner back-online message failed", extra={
                 "error_type": type(exc).__name__, "action": "back_online_failed",
@@ -1927,21 +1927,39 @@ def _start_owner_back_online(source: str) -> None:
 
 
 def _send_back_online_message(conversation_id: str, kind: str, instruction: str, facts: List[str],
-                              owner_id: Optional[str]) -> bool:
+                              owner_id: Optional[str], skip_if_traffic_since: Optional[int] = None) -> bool:
     """Generate one back_online / offline_notice message and hand it to mesh; True when the outbox took it.
 
     Generated through the message queue (normal priority: people's messages go first); on failure
     the plain fallback goes out. Translated like Wind (a failed translation stops Joi). Ignores
     quiet hours and snooze. History gets it only once sent (the scheduler's sent actions; a legacy
     mesh's "ok" is queued for them here). Never logs the text.
-    A DB error stops Joi (exit 78; in the queue worker, whose errors come back without their
-    type). Nothing raises after _send_to_mesh returned, except a DB error.
+    skip_if_traffic_since (ms): nothing is sent (False) when the conversation stored any message,
+    in or out, since then: checked right before generating and again before the hand-off, so an
+    "I was offline" never arrives after she already answered there.
+    A DB error stops Joi (handle_db_error, exit 78; in the queue worker, whose errors come back
+    without their type). Nothing raises after _send_to_mesh returned, except a DB error.
     """
+    skipped = False
+
+    def went_on(stage: str) -> bool:
+        if skip_if_traffic_since is None or not memory.has_messages_since(conversation_id, skip_if_traffic_since):
+            return False
+        logger.info("Back-online: the conversation went on without it, skipped", extra={
+            "kind": kind, "stage": stage, "action": "back_online_notice_skipped",
+        })
+        return True
+
     def generate(_msg) -> Optional[str]:
+        nonlocal skipped
         try:
+            if went_on("generate"):
+                skipped = True
+                return None
             return _generate_back_online_message(conversation_id, instruction, facts)
         except _DB_ERRORS as exc:
-            _back_online_db_failure(exc)
+            handle_db_error(exc, "back_online_db_fail", kind=kind)
+            skipped = True  # the policy let Joi go on (clean stop): send nothing
             return None
 
     try:
@@ -1958,6 +1976,8 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
             "kind": kind, "error_type": type(exc).__name__, "action": "back_online_generate_failed",
         })
         text = None
+    if skipped:
+        return False
     if not text:
         text = BACK_ONLINE_FALLBACKS[kind]
         logger.warning("Back-online: plain fallback text", extra={"kind": kind, "action": "back_online_fallback"})
@@ -1971,6 +1991,8 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
             })
             os._exit(78)
         text = translated
+    if went_on("send"):
+        return False
     message_id = str(uuid.uuid4())
     handed = _send_to_mesh(
         recipient_id="owner" if conversation_id == owner_id else conversation_id,
@@ -2121,7 +2143,7 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
                     back_checks, back_pending = 0, None
                     _start_owner_back_online("keepalive")
         except _DB_ERRORS as exc:
-            _back_online_db_failure(exc)
+            handle_db_error(exc, "back_online_db_fail")
         except Exception as exc:
             logger.error("Keep-alive: owner back-online message not started", extra={
                 "error_type": type(exc).__name__, "action": "back_online_start_failed",
@@ -2191,13 +2213,14 @@ def startup_event():
 def shutdown_event():
     """Stop the message queue worker, scheduler, and close connections on app shutdown.
 
-    Writes the clean-stop mark last before the store closes; tamper and fail-hard stops
-    (os._exit) never get here, which is how the next start tells them apart.
+    Writes the clean-stop mark first, before anything slow: a stop that systemd cuts short still
+    counts as clean. Tamper and fail-hard stops (os._exit) never get here, which is how the next
+    start tells them apart. The store is told first that a clean stop began (a thread still at work
+    when the store closes then meets a closed connection without stopping Joi as a DB fault), and
+    the keep-alive is joined before the store closes.
     """
-    _keepalive_stop.set()
-    if scheduler:
-        scheduler.stop()
-    message_queue.stop()
+    db_shutdown_begun()
+    _keepalive_stop.set()  # before the mark: no last-alive write after it (_mark_alive checks under _alive_lock)
     try:
         with _alive_lock:
             memory.set_state("joi_clean_stop_at", str(_now_ms()))
@@ -2205,6 +2228,15 @@ def shutdown_event():
         logger.error("Clean-stop mark not written", extra={
             "error_type": type(exc).__name__, "action": "joi_clean_stop_failed",
         })
+    if scheduler:
+        scheduler.stop()
+    message_queue.stop()
+    if _keepalive_thread is not None:
+        _keepalive_thread.join(timeout=KEEPALIVE_JOIN_SECONDS)
+        if _keepalive_thread.is_alive():
+            logger.warning("Keep-alive still busy at the clean stop: the store closes anyway", extra={
+                "timeout_seconds": KEEPALIVE_JOIN_SECONDS, "action": "keepalive_join_timeout",
+            })
     memory.close()
     llm.close()
     logger.info("Joi API shutting down")
@@ -5542,10 +5574,18 @@ def _send_to_mesh(
 
     A row already in the outbox (a re-post, or a resend written by _resend_outbox_row)
     skips the outbound rate limit: the message was counted when it was first sent.
+
+    A DB error in the outbox reads and writes stops Joi (handle_db_error, exit 78), never raises
+    to the caller (whose broad except would send again under a new id). When the policy lets Joi
+    go on (a closed store during the clean stop): False before the post, True after it.
     """
     if not message_id:
         message_id = str(uuid.uuid4())
-    known = memory.get_outbox(message_id) is not None
+    try:
+        known = memory.get_outbox(message_id) is not None
+    except _DB_ERRORS as exc:
+        handle_db_error(exc, "outbox_db_fail", message_id=message_id, kind=kind)
+        return False
 
     # Check outbound rate limit (critical messages bypass)
     if not known:
@@ -5570,22 +5610,26 @@ def _send_to_mesh(
         with _send_locks_lock:
             _last_send_times[convo_id] = time.time()
 
-    # Outbox row first (fail loud if the write fails); a retry reuses the existing row.
+    # Outbox row first (fail hard if the write fails); a retry reuses the existing row.
     if not known:
         row_meta = dict(meta) if meta else {}
         row_meta.setdefault("base_text", text)
-        memory.add_outbox({
-            "message_id": message_id,
-            "kind": kind,
-            "conversation_id": conversation.id,
-            "conv_type": conversation.type,
-            "recipient_id": recipient_id,
-            "recipient_transport_id": recipient_transport_id,
-            "reply_to": reply_to,
-            "text": text,
-            "meta": row_meta,
-            "state": "unsent",
-        })
+        try:
+            memory.add_outbox({
+                "message_id": message_id,
+                "kind": kind,
+                "conversation_id": conversation.id,
+                "conv_type": conversation.type,
+                "recipient_id": recipient_id,
+                "recipient_transport_id": recipient_transport_id,
+                "reply_to": reply_to,
+                "text": text,
+                "meta": row_meta,
+                "state": "unsent",
+            })
+        except _DB_ERRORS as exc:
+            handle_db_error(exc, "outbox_db_fail", message_id=message_id, kind=kind)
+            return False
 
     url = f"{settings.mesh_url}/api/v1/message/outbound"
 
@@ -5629,8 +5673,19 @@ def _send_to_mesh(
         why = type(exc).__name__
         logger.error("Failed to send to mesh", extra={"error": str(exc), "message_id": message_id, "kind": kind})
 
+    try:
+        if outcome in ("queued", "sent"):
+            memory.set_outbox_state(message_id, outcome, mesh_epoch=epoch)
+        elif outcome == "failed":
+            memory.set_outbox_state(message_id, "failed")
+        elif kind in ("wind", "wakeup"):
+            # Never retried: Wind recorded nothing, so nothing is lost by dropping
+            memory.set_outbox_state(message_id, "dropped")
+    except _DB_ERRORS as exc:
+        handle_db_error(exc, "outbox_db_fail", message_id=message_id, kind=kind)
+        return outcome in ("queued", "sent")  # mesh has it: no new copy
+
     if outcome in ("queued", "sent"):
-        memory.set_outbox_state(message_id, outcome, mesh_epoch=epoch)
         logger.info("Handed message to mesh", extra={
             "message_id": message_id, "kind": kind, "state": outcome, "action": "mesh_send",
         })
@@ -5638,12 +5693,7 @@ def _send_to_mesh(
         wind_orchestrator.record_outbound(conversation.id)
         return True
 
-    if outcome == "failed":
-        memory.set_outbox_state(message_id, "failed")
-    elif kind in ("wind", "wakeup"):
-        # Never retried: Wind recorded nothing, so nothing is lost by dropping
-        memory.set_outbox_state(message_id, "dropped")
-    else:
+    if outcome != "failed" and kind not in ("wind", "wakeup"):
         # unsent: the outbox owns the retry (same id); the caller is done
         logger.error("Mesh did not accept message, outbox will retry", extra={
             "message_id": message_id, "kind": kind, "outcome": outcome, "reason": why, "action": "mesh_send_unsent",
@@ -5658,7 +5708,7 @@ def _send_to_mesh(
 # --- Resend what mesh lost (on its "up") ---
 
 RESEND_MAX_AGE_HOURS = 72  # a never-sent message older than this is marked failed, not resent
-RESEND_LABEL_AFTER_MINUTES = 15  # held for less than this: resent as is, no label
+# Held for less than 15 min (scheduler.DELAY_LABEL_AFTER_MINUTES): resent as is, no label (delay_label)
 _resend_pass_lock = threading.Lock()  # one resend pass at a time; an overlapping "up" waits
 _mesh_up_epoch: Optional[str] = None  # epoch of the newest "up"; every pass resolves against it
 _resend_thread: Optional[threading.Thread] = None  # the newest pass thread
@@ -5698,7 +5748,7 @@ def _run_resend_pass(dropped_only: bool = False) -> bool:
     Uses the newest "up" epoch, read under the lock, so a pass that waited for an earlier one
     never resends what mesh accepted in its current epoch. dropped_only (keep-alive recovery):
     dropped rows only, queued/stalled stay for mesh's next "up". True when the pass completed,
-    False when it ended early on an error.
+    False when it ended early on an error. A DB error stops Joi (handle_db_error, exit 78).
     """
     with _resend_pass_lock:
         epoch = _mesh_up_epoch
@@ -5710,10 +5760,13 @@ def _run_resend_pass(dropped_only: bool = False) -> bool:
                 lost = [r for r in rows if r["state"] == "dropped" or r["mesh_epoch"] != epoch]
             for row in lost:
                 _resend_outbox_row(row)
+        except _DB_ERRORS as exc:
+            handle_db_error(exc, "mesh_resend_db_fail")
+            return False
         except Exception as exc:
             # Rows not handled stay dropped/queued: the next "up" (or the 20 min rule) picks them up
             logger.error("Resend pass failed", extra={
-                "error_type": type(exc).__name__, "error": str(exc), "action": "mesh_resend_error",
+                "error_type": type(exc).__name__, "action": "mesh_resend_error",
             })
             return False
         logger.info("Resend pass done", extra={
@@ -5725,13 +5778,17 @@ def _run_resend_pass(dropped_only: bool = False) -> bool:
 def _resend_outbox_row(row: dict) -> None:
     """Resolve one row that never reached sent: resend it, or mark it failed/dropped.
 
-    Claim before send: the old row moves first (one atomic update) and the new row is
-    written and posted only if that move applied, so a late status push never makes a
-    second copy. Call only from _run_resend_pass (under _resend_pass_lock): resent is set
-    nowhere else, so a claimed state of resent is this call's own. The label is built from
-    meta.base_text (the original text), so a resend of a resend carries one label.
+    Claim before send: the old row moves to resent and the new row is written in one
+    transaction (memory.claim_resend), and posted only if the claim applied, so a late status
+    push never makes a second copy and a DB error never leaves a claim without its replacement.
+    Call only from _run_resend_pass (under _resend_pass_lock): resent is set nowhere else, so a
+    claimed state of resent is this call's own. The label (delay_label, shared with late
+    reminders) is built on meta.base_text (the original text), so a resend of a resend carries
+    one label; a reminder's delay counts from its due time (meta.due_at_ms) when known.
     The 72 h limit counts from the first copy (meta.first_created_at, carried along every
     resend), so a chain of resends across mesh restarts cannot go on forever.
+    A tamper row is never resent: its text speaks of the stop as happening now. It becomes
+    failed, so the pending tamper alert goes out in past tense (_deliver_alerts).
     Resends are not stored in the message history.
     """
     old_id, kind = row["message_id"], row["kind"]
@@ -5755,37 +5812,31 @@ def _resend_outbox_row(row: dict) -> None:
                     "message_id": old_id, "kind": kind, "action": "mesh_resend_wind_dropped",
                 })
         return
+    if kind == "tamper":
+        after = memory.set_outbox_state(old_id, "failed")
+        if after is not None and after["state"] == "failed":
+            logger.warning("Lost tamper alert not resent: the pending alert goes out in past tense", extra={
+                "message_id": old_id, "kind": kind, "action": "mesh_resend_tamper_failed",
+            })
+        return
 
     base_text = meta.get("base_text") or row["text"]
-    delay_ms = int(time.time() * 1000) - first_created_at
-    label = ""
-    if kind in ("alert", "tamper") or delay_ms < RESEND_LABEL_AFTER_MINUTES * 60_000:
-        pass  # critical rows and short delays go out as they were
-    else:
-        held = duration_label(delay_ms)
-        if kind in ("reminder", "note_reminder"):
-            due_local = meta.get("due_local")
-            if due_local and delay_ms >= 24 * 3600 * 1000:
-                tz = memory.get_conversation_zoneinfo(row["conversation_id"])
-                due_local = f"{datetime.fromtimestamp(first_created_at / 1000, tz):%a} {due_local}"
-            for_when = f" for {due_local}" if due_local else ""
-            label = f"[Delayed {held}: Joi's reminder{for_when}, held up while she was offline] "
-        else:  # reply, reaction, command
-            label = f"[Delayed {held}: this was on its way when Joi went offline]\n"
-
-    claimed = memory.set_outbox_state(old_id, "resent")
-    if claimed is None or claimed["state"] != "resent":
-        logger.info("Lost message resolved meanwhile, not resent", extra={
-            "message_id": old_id, "kind": kind, "state": claimed["state"] if claimed else None,
-            "action": "mesh_resend_skipped",
-        })
-        return
+    held_since = first_created_at
+    tz = None
+    if kind in ("reminder", "note_reminder"):
+        due_at_ms = meta.get("due_at_ms")
+        if isinstance(due_at_ms, int) and not isinstance(due_at_ms, bool) and 0 < due_at_ms <= first_created_at:
+            held_since = due_at_ms  # a reminder that fired late: its delay counts from the due time
+        tz = memory.get_conversation_zoneinfo(row["conversation_id"])
+    # "" for an alert or a delay under 15 min: those go out as they were
+    label = delay_label(kind, held_since, int(time.time() * 1000), meta.get("due_local"), tz)
 
     new_id = str(uuid.uuid4())
     text = label + base_text
     new_meta = {**meta, "resend_of": old_id, "base_text": base_text, "first_created_at": first_created_at}
-    # Written before the post: if the post does not get through, the outbox retries it
-    memory.add_outbox({
+    # Claim and replacement row in one transaction, written before the post: if the post does not
+    # get through, the outbox retries it
+    claimed = memory.claim_resend(old_id, {
         "message_id": new_id,
         "kind": kind,
         "conversation_id": row["conversation_id"],
@@ -5797,13 +5848,19 @@ def _resend_outbox_row(row: dict) -> None:
         "meta": new_meta,
         "state": "unsent",
     })
+    if claimed is None or claimed["state"] != "resent":
+        logger.info("Lost message resolved meanwhile, not resent", extra={
+            "message_id": old_id, "kind": kind, "state": claimed["state"] if claimed else None,
+            "action": "mesh_resend_skipped",
+        })
+        return
     _send_to_mesh(
         recipient_id=row["recipient_id"],
         recipient_transport_id=row["recipient_transport_id"],
         conversation=InboundConversation(type=row["conv_type"], id=row["conversation_id"]),
         text=text,
         reply_to=row.get("reply_to"),
-        is_critical=kind in ("alert", "tamper"),
+        is_critical=kind == "alert",
         kind=kind,
         meta=new_meta,
         message_id=new_id,
@@ -5881,6 +5938,9 @@ def main():
         host=settings.bind_host,
         port=settings.bind_port,
         log_level=settings.log_level.lower(),
+        # A stop under load (an LLM reply in flight) ends well inside systemd's stop timeout, so
+        # shutdown_event runs and the next start sees a clean restart, not a crash
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
     )
 
 

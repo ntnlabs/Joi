@@ -9,11 +9,13 @@ import math
 import os
 import random
 import re
-import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
+
+# DB errors from either driver (sqlcipher3's classes are not stdlib subclasses) and the one policy for them
+from memory.store import DB_ERRORS, handle_db_error
 
 from .config import WindConfig
 from .state import WindStateManager, _MOOD_VALENCE
@@ -346,14 +348,9 @@ class WindOrchestrator:
                     continue
                 should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold = self.check_impulse(conversation_id, now)
                 results.append((conversation_id, should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold))
-            except sqlite3.DatabaseError as e:
-                logger.critical("DB error in check_impulse - SHUTTING DOWN", extra={
-                    "conversation_id": conversation_id,
-                    "error": str(e),
-                    "action": "check_impulse_db_fail",
-                })
-                time.sleep(1)
-                os._exit(78)
+            except DB_ERRORS as e:
+                handle_db_error(e, "check_impulse_db_fail")  # exit 78 (ids only, never the error text)
+                results.append((conversation_id, False, "db_error", None, 0.0, 0.0, 0.0, self.config.impulse_threshold))
             except Exception as e:
                 logger.error(
                     "Error checking impulse",
