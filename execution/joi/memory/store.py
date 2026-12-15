@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import sqlite3 as _stdlib_sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -34,6 +35,45 @@ except ImportError:
     SQLITE_VEC_AVAILABLE = False
 
 logger = logging.getLogger("joi.memory")
+
+# --- DB errors: one policy for the whole process ---
+# Either driver's errors: sqlcipher3's classes are not subclasses of the stdlib ones
+DB_ERRORS = (_stdlib_sqlite3.DatabaseError, sqlite3.DatabaseError)
+_PROGRAMMING_ERRORS = (_stdlib_sqlite3.ProgrammingError, sqlite3.ProgrammingError)
+_OPERATIONAL_ERRORS = (_stdlib_sqlite3.OperationalError, sqlite3.OperationalError)
+# "database is locked" (another connection held the lock past the busy timeout) is fatal for now,
+# like every other DB error. The one switch: False makes it a skipped operation (logged, Joi goes on).
+DB_LOCKED_IS_FATAL = True
+_db_closing = threading.Event()  # set once the process began its clean stop
+
+
+def db_shutdown_begun() -> None:
+    """The process began its clean stop: from now on a closed connection is expected, not a fault."""
+    _db_closing.set()
+
+
+def handle_db_error(exc: BaseException, action: str, **fields: Any) -> None:
+    """The one DB-error policy (integrity over uptime): a CRITICAL log, then os._exit(78).
+
+    Not fatal (logged; the caller then abandons what it was doing):
+    - a ProgrammingError from a closed connection once db_shutdown_begun() was called (a thread
+      still at work when the clean stop closed the store);
+    - "database is locked" while DB_LOCKED_IS_FATAL is False.
+    Logs the error type and the caller's fields (ids, kinds, counts), never the error text.
+    """
+    text = str(exc).lower()
+    error_type = type(exc).__name__
+    if _db_closing.is_set() and isinstance(exc, _PROGRAMMING_ERRORS) and "closed" in text:
+        logger.info("DB closed by the clean stop: operation skipped", extra={
+            "error_type": error_type, "action": action, **fields})
+        return
+    if not DB_LOCKED_IS_FATAL and isinstance(exc, _OPERATIONAL_ERRORS) and "locked" in text:
+        logger.warning("DB locked: operation skipped", extra={"error_type": error_type, "action": action, **fields})
+        return
+    logger.critical("DB error - SHUTTING DOWN", extra={"error_type": error_type, "action": action, **fields})
+    time.sleep(1)  # let the log line out
+    os._exit(78)
+
 
 # Common stopwords filtered out from FTS queries
 _STOPWORDS = {
@@ -2451,6 +2491,15 @@ class MemoryStore:
         cursor = conn.execute(query, params)
         return cursor.fetchone()[0]
 
+    def has_messages_since(self, conversation_id: str, since_ms: int) -> bool:
+        """True if the conversation stored any message, in or out, at or after since_ms (when Joi
+        stored it, archived ones too): it went on, e.g. someone wrote and she answered."""
+        row = self._connect().execute(
+            "SELECT 1 FROM messages WHERE conversation_id = ? AND created_at >= ? LIMIT 1",
+            (conversation_id, since_ms),
+        ).fetchone()
+        return row is not None
+
     # --- System State Operations ---
 
     def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -2588,6 +2637,45 @@ class MemoryStore:
         )
         conn.commit()
         return self.get_outbox(message_id)
+
+    def claim_resend(self, old_id: str, new_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Claim a lost row (move it to resent) and insert its replacement, in one transaction.
+
+        The claim applies only while the row never reached sent (unsent/queued/stalled/dropped,
+        as set_outbox_state allows); when it is refused nothing is inserted. A DB error rolls both
+        back and is raised: the row is still there to resend, never claimed without a replacement.
+        Returns the old row after the call (state resent when this call claimed it), None if unknown.
+        """
+        prior = list(self._OUTBOX_ORDER[:self._OUTBOX_ORDER.index("sent")]) + ["dropped"]
+        marks = ",".join("?" for _ in prior)
+        now_ms = int(time.time() * 1000)
+        meta = new_row.get("meta")
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                f"UPDATE outbox SET state = 'resent', updated_at = ? WHERE message_id = ? AND state IN ({marks})",
+                (now_ms, old_id, *prior),
+            )
+            if cur.rowcount == 1:
+                conn.execute(
+                    """
+                    INSERT INTO outbox (message_id, kind, conversation_id, conv_type, recipient_id,
+                        recipient_transport_id, reply_to, text, meta, state, mesh_epoch, signal_timestamp,
+                        created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_row["message_id"], new_row["kind"], new_row["conversation_id"], new_row["conv_type"],
+                        new_row["recipient_id"], new_row["recipient_transport_id"], new_row.get("reply_to"),
+                        new_row["text"], json.dumps(meta) if isinstance(meta, dict) else meta,
+                        new_row.get("state", "unsent"), None, None, now_ms, now_ms,
+                    ),
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return self.get_outbox(old_id)
 
     def get_outbox_in_states(self, states: List[str]) -> List[Dict[str, Any]]:
         if not states:

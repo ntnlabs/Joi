@@ -4,21 +4,18 @@ import logging
 import os
 import queue
 import random
-import sqlite3
 import time
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
-from memory.store import sqlite3 as _store_sqlite  # sqlcipher3 when installed
+# DB errors from either driver (sqlcipher3's classes are not stdlib subclasses) and the one policy
+# for them (memory/store.py: exit 78, except a closed store during a clean stop)
+from memory.store import DB_ERRORS as _DB_ERRORS, duration_label, handle_db_error
 from reminders import parse_recurrence_interval
 
 logger = logging.getLogger("joi.api.scheduler")
-
-# DB errors from either driver: the store uses sqlcipher3 when installed, whose classes are
-# not subclasses of the stdlib ones. Recording a sent message fails hard on these (exit 78).
-_DB_ERRORS = (sqlite3.DatabaseError, _store_sqlite.DatabaseError)
 
 # Tick intervals (assuming 60s base interval)
 _TICKS_CONFIG_SYNC = 10      # Config sync every ~10 minutes
@@ -35,6 +32,32 @@ _OUTBOX_RETENTION_DAYS = 7       # final rows are purged after this
 _SENT_ACTION_KINDS = ("wind", "wakeup", "alert", "tamper", "back_online", "offline_notice")
 # Joi's "I'm back" / "I was offline": the history prefix each is stored with once sent
 _BACK_ONLINE_PREFIXES = {"back_online": "[JOI-BACK] ", "offline_notice": "[JOI-NOTICE] "}
+
+# Joi's messages that go out late: held this long or longer they carry a "[Delayed ...]" label
+DELAY_LABEL_AFTER_MINUTES = 15
+
+
+def delay_label(kind: str, held_since_ms: int, now_ms: int, due_local: Optional[str] = None, tz=None) -> str:
+    """The label of a message of Joi's that goes out late, "" when none is due.
+
+    One label for both cases: a reminder that fires late (held by the mesh-offline gate or by Joi's
+    own downtime) and a resend of a message mesh lost. held_since_ms: when it should have gone out
+    (a reminder's due time, else when its first copy was handed to mesh). Under
+    DELAY_LABEL_AFTER_MINUTES, and always for alert/tamper (critical, never labelled): "". A reminder
+    or note reminder names its due time (due_local, HH:MM), with the weekday of held_since_ms in tz
+    once the delay reaches 24 h; anything else says it was on its way. English only.
+    """
+    delay_ms = now_ms - held_since_ms
+    if kind in ("alert", "tamper") or delay_ms < DELAY_LABEL_AFTER_MINUTES * 60_000:
+        return ""
+    held = duration_label(delay_ms)
+    if kind in ("reminder", "note_reminder"):
+        when = due_local or ""
+        if when and tz is not None and delay_ms >= 24 * 3600 * 1000:
+            when = f"{datetime.fromtimestamp(held_since_ms / 1000, tz):%a} {when}"
+        for_when = f" for {when}" if when else ""
+        return f"[Delayed {held}: Joi's reminder{for_when}, held up while she was offline] "
+    return f"[Delayed {held}: this was on its way when Joi went offline]\n"
 
 
 def _tamper_alert_deadline() -> float:
@@ -181,6 +204,30 @@ class Scheduler:
             return due.astimezone(self._get_conversation_tz(conversation_id)).strftime("%H:%M")
         except Exception:
             return ""
+
+    @staticmethod
+    def _due_ms(due) -> Optional[int]:
+        """Due time in epoch ms (due: aware datetime or ISO string, naive = UTC); None if unreadable."""
+        try:
+            if isinstance(due, str):
+                due = datetime.fromisoformat(due.replace("Z", "+00:00"))
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+            return int(due.timestamp() * 1000)
+        except Exception:
+            return None
+
+    def _late_label(self, kind: str, due, conversation_id: str, tick_ms: int) -> tuple:
+        """(label, due_local, due_ms) for a reminder or note reminder firing now: the resend's label
+        when it fires DELAY_LABEL_AFTER_MINUTES or more after its due time (held by the mesh-offline
+        gate or by Joi's own downtime), else "". tick_ms is the pass's start, so reminders due
+        together get the same label however long each generation takes."""
+        due_local = self._due_local(due, conversation_id)
+        due_ms = self._due_ms(due)
+        if due_ms is None:
+            return "", due_local, None
+        return (delay_label(kind, due_ms, tick_ms, due_local, self._get_conversation_tz(conversation_id)),
+                due_local, due_ms)
 
     def _get_conversation_tz(self, conversation_id: str):
         """Per-conversation timezone, falls back to UTC."""
@@ -953,11 +1000,7 @@ class Scheduler:
                 rows = (self._memory.get_unrecorded_sent(conversation_id)
                         + self._memory.get_unrecorded_notices(conversation_id))
             except _DB_ERRORS as e:
-                logger.critical("DB error looking up sent messages - SHUTTING DOWN", extra={
-                    "error_type": type(e).__name__, "action": "outbox_sent_lookup_db_fail",
-                })
-                time.sleep(1)
-                os._exit(78)
+                handle_db_error(e, "outbox_sent_lookup_db_fail")
                 return 0
             for row in rows:
                 if self._run_sent_actions(row["message_id"]):
@@ -975,9 +1018,9 @@ class Scheduler:
         Runs on the scheduler thread (drain, legacy "ok" at the send) and on the inbound path
         (record_sent_for_conversation), under _sent_actions_lock. The first arrival at sent,
         delivered or read wins (a receipt can overtake the sent push; a late sent after dropped
-        counts too). A DB error stops Joi (exit 78: a half-written record with the claim taken
-        must not go unnoticed); any other error is logged and not retried, the claim is already
-        taken. Logs ids only. True when this call recorded the message.
+        counts too). A DB error stops Joi (handle_db_error, exit 78: a half-written record with the
+        claim taken must not go unnoticed); any other error is logged and not retried, the claim is
+        already taken. Logs ids only. True when this call recorded the message.
         """
         if not self._memory:
             return False
@@ -999,12 +1042,7 @@ class Scheduler:
                 else:
                     self._on_wakeup_sent(row)
             except _DB_ERRORS as e:
-                logger.critical("DB error recording a sent message - SHUTTING DOWN", extra={
-                    "message_id": message_id, "kind": kind, "error_type": type(e).__name__,
-                    "action": "outbox_sent_actions_db_fail",
-                })
-                time.sleep(1)
-                os._exit(78)
+                handle_db_error(e, "outbox_sent_actions_db_fail", message_id=message_id, kind=kind)
                 return False
             except Exception as e:
                 logger.error("Outbox: sent actions failed, not retried", extra={
@@ -1161,7 +1199,10 @@ class Scheduler:
         queued/stalled rows not updated for 20 min become dropped (a late sent is still
         accepted). unsent rows younger than 30 min are re-posted with the same message_id so
         mesh can dedupe; older ones become dropped and are resent by mesh's next "up".
-        Wind/wake-up rows are never re-posted. Stops at the first re-post mesh still does not
+        Wind/wake-up rows are never re-posted. Nor is a tamper row: Joi stops right after writing
+        it, so one seen here is from a process that stopped, and its text speaks of that stop as
+        happening now; it becomes failed, and the pending tamper alert goes out in past tense
+        (_deliver_alerts). Stops at the first re-post mesh still does not
         take, so an unreachable mesh costs one attempt per tick. While mesh is offline nothing is
         re-posted (the drop rules still run). Logs ids and counts only.
         """
@@ -1177,6 +1218,13 @@ class Scheduler:
         retry_since = now_ms - _UNSENT_RETRY_MINUTES * 60 * 1000
         for row in self._memory.get_outbox_in_states(["unsent"]):
             message_id, kind = row["message_id"], row["kind"]
+            if kind == "tamper":
+                after = self._memory.set_outbox_state(message_id, "failed")
+                if after is not None and after["state"] == "failed":
+                    logger.warning("Outbox: tamper alert from before the stop never re-posted, marked failed", extra={
+                        "message_id": message_id, "action": "outbox_tamper_failed",
+                    })
+                continue
             if row["created_at"] < retry_since:
                 after = self._memory.set_outbox_state(message_id, "dropped")
                 if after is not None and after["state"] == "dropped":
@@ -1497,11 +1545,16 @@ class Scheduler:
             logger.warning("Scheduler: Wind impulse check failed", extra={"error": str(e)})
 
     def _check_reminders(self):
-        """Check for due reminders and send them."""
+        """Check for due reminders and send them.
+
+        One that fires 15 min or more after its due time (held while mesh was offline, or while
+        Joi was down) carries the resend's label, counted from the due time at the pass's start.
+        """
         if not self._reminder_manager or not self._generate_reminder_message:
             return
         if self._mesh_offline():
             return  # due reminders stay pending and fire once mesh is back
+        tick_ms = int(time.time() * 1000)
         try:
             due_reminders = self._reminder_manager.get_due()
         except Exception as e:
@@ -1562,16 +1615,19 @@ class Scheduler:
                 # Translate outbound if needed
                 original_en = message_text
                 message_text = self._translate_if_needed(message_text, reminder.conversation_id)
+                # Late (held by the offline gate or Joi's downtime): the resend's label; base_text stays
+                # unlabelled and due_at_ms is kept, so a resend counts from the due time with one label
+                label, due_local, due_ms = self._late_label("reminder", reminder.due_at, reminder.conversation_id, tick_ms)
 
                 success = self._send_to_mesh(
                     recipient_id="owner",
                     recipient_transport_id=reminder.conversation_id,
                     conversation=conversation,
-                    text=message_text,
+                    text=label + message_text,
                     reply_to=None,
                     is_critical=False,
                     kind="reminder",
-                    meta={"due_local": self._due_local(reminder.due_at, reminder.conversation_id), "base_text": message_text},
+                    meta={"due_local": due_local, "base_text": message_text, "due_at_ms": due_ms},
                 )
 
                 if success:
@@ -1581,13 +1637,13 @@ class Scheduler:
                         message_id=message_id,
                         direction="outbound",
                         content_type="text",
-                        content_text=f"[JOI-REMINDER] {message_text}",
+                        content_text=f"[JOI-REMINDER] {label}{message_text}",
                         timestamp=int(time.time() * 1000),
                         conversation_id=reminder.conversation_id,
                     )
 
                     if message_text != original_en:
-                        self._memory.update_translated_text(message_id, f"[JOI-REMINDER] {original_en}")
+                        self._memory.update_translated_text(message_id, f"[JOI-REMINDER] {label}{original_en}")
 
                     # Mark fired then reschedule if recurring
                     self._reminder_manager.mark_fired(reminder.id)
@@ -1614,6 +1670,7 @@ class Scheduler:
                         "title": reminder.title[:30],
                         "conversation_id": reminder.conversation_id,
                         "recurring": is_recurring,
+                        "late_label": bool(label),
                         "action": "reminder_sent",
                     })
                 else:
@@ -1630,11 +1687,15 @@ class Scheduler:
                 }, exc_info=True)
 
     def _check_note_reminders(self):
-        """Check for notes with a past remind_at and send soft notifications."""
+        """Check for notes with a past remind_at and send soft notifications.
+
+        Late ones (15 min or more after remind_at) carry the resend's label, as in _check_reminders.
+        """
         if not self._note_manager:
             return
         if self._mesh_offline():
             return  # flagged notes stay flagged and go out once mesh is back
+        tick_ms = int(time.time() * 1000)
         try:
             due_notes = self._note_manager.get_due_reminders()
         except Exception as e:
@@ -1657,16 +1718,17 @@ class Scheduler:
 
                 conv_type = "direct"
                 conversation = self._InboundConversation(type=conv_type, id=note.conversation_id)
+                label, due_local, due_ms = self._late_label("note_reminder", note.remind_at, note.conversation_id, tick_ms)
 
                 success = self._send_to_mesh(
                     recipient_id="owner",
                     recipient_transport_id=note.conversation_id,
                     conversation=conversation,
-                    text=message_text,
+                    text=label + message_text,
                     reply_to=None,
                     is_critical=False,
                     kind="note_reminder",
-                    meta={"due_local": self._due_local(note.remind_at, note.conversation_id), "base_text": message_text},
+                    meta={"due_local": due_local, "base_text": message_text, "due_at_ms": due_ms},
                 )
 
                 if success:
@@ -1676,7 +1738,7 @@ class Scheduler:
                             message_id=message_id,
                             direction="outbound",
                             content_type="text",
-                            content_text=f"[JOI-NOTE-REMINDER] {message_text}",
+                            content_text=f"[JOI-NOTE-REMINDER] {label}{message_text}",
                             timestamp=int(time.time() * 1000),
                             conversation_id=note.conversation_id,
                         )
@@ -1684,6 +1746,7 @@ class Scheduler:
                     logger.info("Note reminder sent", extra={
                         "note_id": note.id,
                         "conversation_id": note.conversation_id,
+                        "late_label": bool(label),
                         "action": "note_reminder_sent",
                     })
                 else:
