@@ -302,12 +302,24 @@ ignores a duplicate id); a `queued`/`stalled` row with no news for 20 minutes co
 
 When mesh stops or restarts, it says which messages it never sent (`shutting_down`), and says `up`
 when it is back. Joi then resends what was lost, once: replies, reactions, commands, reminders,
-note reminders and alerts. Wind and wake-up messages are dropped. A message held less than 15
+note reminders and alerts. Wind and wake-up messages are dropped. A tamper alert is never resent
+as it was: its text says she is stopping right now. Its row is marked failed (also an `unsent`
+one the next start finds), and the pending tamper alert goes out in past tense once mesh is back.
+A message held less than 15
 minutes goes out unchanged; from 15 minutes on it carries a label such as
 `[Delayed 3 hours: this was on its way when Joi went offline]`, and reminders
 `[Delayed 3 hours: Joi's reminder for 09:30, held up while she was offline]`. Alerts are never
 labelled. A message first sent more than 72 hours ago is marked failed instead (checked before the kind, so Wind, wake-up and "I'm back" rows also end as failed, not dropped). Resends are not
 stored in the conversation history.
+
+A reminder or note reminder that fires 15 minutes or more after its due time (it waited while
+mesh was offline, or while Joi was down) carries the same reminder label, counted from its due
+time; reminders due together get the same label. Under 15 minutes there is none. If it is lost
+and resent later, the resend still carries one label, counted from the due time.
+
+Mesh keeps its pending state pushes (`sent`, `delivered`, `read`, `failed`) when Joi goes quiet
+for a while; they arrive after her next config push, before mesh's `up`, so a message that went
+out during the silence is not resent.
 
 ### Keep-alive and offline state
 
@@ -328,13 +340,18 @@ While mesh is offline:
 - Unsent rows are not re-posted.
 
 A `signal_unlinked` or `clock_skew` stop is logged by Joi as an ERROR and needs a person on the mesh
-VM (see `execution/mesh/proxy/README.md`).
+VM (see `execution/mesh/proxy/README.md`). If only mesh's clock is off by more than Joi's HMAC
+timestamp tolerance (5 minutes by default), Joi rejects mesh's `clock_skew` push and shows mesh as
+`unreachable` instead; the mesh journal has the reason.
 
 ### Why she was down
 
 At each start Joi classifies the gap since `joi_last_alive_at`: updated (code commit changed),
 tamper stop, machine rebooted (boot time after the last-alive time), clean restart (her shutdown
-wrote `joi_clean_stop_at`), or crash/power cut (none of those). A gap longer than 76 s between two
+wrote `joi_clean_stop_at`), or crash/power cut (none of those). The clean-stop mark is the first
+thing her shutdown writes, and uvicorn gives a request still in flight (an LLM reply) at most 60 s,
+so a routine restart under load ends inside systemd's stop timeout (90 s) and still counts as
+clean. A gap longer than 76 s between two
 keep-alive writes without a restart (a frozen or suspended VM) counts as a crash. The result is
 kept in `pending_back_online` until the owner has been told.
 
@@ -352,7 +369,8 @@ kept in `pending_back_online` until the owner has been told.
 - Everyone in the `missed` list of mesh's `up` (their messages were dropped while signal-cli was
   stopped) gets a short "I was offline". Nobody else hears anything. It ignores quiet hours and
   snooze and is stored in that conversation's history as her message only once sent; a dropped
-  one is not resent. Fallbacks when generation fails: "I'm back." and "I was offline for a while
+  one is not resent. It is skipped when that conversation already went on after mesh came back
+  (someone wrote, or she answered), checked before it is generated and again before it is sent. Fallbacks when generation fails: "I'm back." and "I was offline for a while
   and couldn't read messages. I'm back now."
 
 ### Tunable instructions: `_back_online.txt`
@@ -382,7 +400,12 @@ and the change counts after the restart. Edit it with Joi stopped, or expect tha
 ### Exit code 78
 
 Joi's own exit 78 (tamper stop, or a database error where a half-written record must not go
-unnoticed) is unchanged: the unit does not restart her, a person starts her. Mesh uses 78 too, for
+unnoticed) is unchanged: the unit does not restart her, a person starts her. Every database error
+of either driver (stdlib sqlite3 or sqlcipher3) takes this path: the outbox writes, the resend
+pass, the sent actions, the back-online messages and Wind's impulse check use one policy
+(`handle_db_error` in `memory/store.py`). "database is locked" counts as fatal too, for now
+(`DB_LOCKED_IS_FATAL`). The one exception: once a clean stop has begun, a thread that meets the
+closed store logs it and gives up, without an exit 78. Mesh uses 78 too, for
 different reasons (Signal unlinked, wrong clock); see the mesh README.
 
 ### Deploying this

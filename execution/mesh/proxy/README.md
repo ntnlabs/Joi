@@ -123,8 +123,11 @@ answers a 4xx other than 401/403/408/429. A message mesh cannot send is given up
 queued (`failed`, reason `expired`); one whose outcome is unknown is tried once more at most.
 
 Everything in the queue and notifier is in memory: mesh stays stateless. When Joi goes quiet (2
-missed watchdog cycles) mesh clears the key, empties the queue and notifier, stops signal-cli and
-starts a new epoch; Joi's next config push starts signal-cli again and mesh sends `up`.
+missed watchdog cycles) mesh clears the key, empties the queue, stops signal-cli and starts a new
+epoch; Joi's next config push starts signal-cli again and mesh sends `up`. The notifier keeps its
+pending state pushes (`sent`, `delivered`, `read`, `failed`; signed at each attempt, so they go out
+once Joi's push brings the key back, ahead of the new `up`) and drops only pending lifecycle pushes
+(an old `up` would carry the old epoch). Its bounds stay: 1000 pushes, 15 min each.
 
 ### Graceful stop (SIGTERM)
 
@@ -132,6 +135,7 @@ starts a new epoch; Joi's next config push starts signal-cli again and mesh send
 and forwarding inbound messages, flushes the queue for at most 20 s, tells Joi which ids were not
 sent and why (`shutting_down`, at most 10 s), closes signal-cli gracefully (15 s) and exits. The
 unit uses `KillMode=mixed` and `TimeoutStopSec=60`, so signal-cli is never killed before its
+15 s. The watchdog's restart of a dead or unresponsive signal-cli gives the old process the same
 15 s. Do not `kill -9` the worker.
 
 ### Exit code 78: mesh stopped itself and stays stopped
@@ -145,7 +149,9 @@ told apart by the CRITICAL line in `journalctl -u mesh-signal-worker`:
 | `Mesh clock is off by more than 5 minutes; check NTP` | Two messages in a row were more than 5 minutes off Signal's delivery time | Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker` |
 
 In both cases mesh first tells Joi (`shutting_down` with reason `signal_unlinked` or
-`clock_skew`), so Joi logs an ERROR, goes offline and holds her outbound work. After a re-link the
+`clock_skew`), so Joi logs an ERROR, goes offline and holds her outbound work. If only mesh's clock
+is off by more than Joi's HMAC timestamp tolerance (5 minutes by default), Joi rejects that push
+and shows mesh as `unreachable` instead (offline after 2 missed keep-alives). After a re-link the
 new device gets no old messages, nobody is notified. Joi's own exit 78 (tamper stop, DB error) is a
 different thing and unchanged; see Joi's README.
 
@@ -270,8 +276,10 @@ signal-cli --config /var/lib/signal-cli jsonRpc --receive-mode=on-connection
 ### Mesh Clock
 
 Mesh compares its clock with Signal's time of delivering each receipt, typing indicator and message
-without attachments to it (attachments are downloaded first, which can take minutes, and the first
-4 s after signal-cli starts are skipped). If two in a row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
+without attachments to it (attachments are downloaded first, which can take minutes). Skipped: the
+first 4 s after every signal-cli start, also a watchdog restart (signal-cli re-emits the envelopes
+it retries, with their old delivery time; the count of off envelopes starts again at 0), and
+envelopes signal-cli could not decrypt or whose sender is untrusted (they carry an `exception`). If two in a row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
 (CRITICAL), tells Joi (reason `clock_skew`) and stops with exit code 78, so systemd does not
 restart it. Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker`.
 
