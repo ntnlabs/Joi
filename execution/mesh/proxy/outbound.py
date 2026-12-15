@@ -262,8 +262,9 @@ class StatusNotifier:
     """Pushes state changes to Joi in FIFO order, in memory only.
 
     One daemon worker retries the head of the queue every `retry_seconds` while
-    `joi_alive()` is true; nothing is attempted while Joi counts as stale, and clear()
-    drops everything (the staleness flush). `post_fn(path, payload, timeout, conversation_id)`
+    `joi_alive()` is true; nothing is attempted while Joi counts as stale. The staleness flush
+    drops only the lifecycle pushes (clear(path)): status pushes wait for Joi's next config push,
+    which brings the key back (each attempt is signed then). `post_fn(path, payload, timeout, conversation_id)`
     makes one attempt and returns "ok", "retry" or "reject:<http status>" (True/False mean ok/retry).
     A rejected push, or one still undelivered PUSH_GIVE_UP_SECONDS after its first attempt,
     is dropped with an error log so it cannot block the pushes behind it.
@@ -310,11 +311,19 @@ class StatusNotifier:
             self._items.append([path, payload, conversation_id, None])
             self._cond.notify_all()
 
-    def clear(self) -> int:
-        """Drop everything queued; return the count."""
+    def clear(self, path: Optional[str] = None) -> int:
+        """Drop everything queued, or only the pushes to `path`; return the count.
+
+        An entry the worker is attempting right now is removed too: the worker only ever removes
+        the same entry, so it drops nothing else when that attempt ends.
+        """
         with self._cond:
             count = len(self._items)
-            self._items.clear()
+            if path is None:
+                self._items.clear()
+            else:
+                self._items = deque(item for item in self._items if item[0] != path)
+            count -= len(self._items)
         return count
 
     def flush(self, timeout: float) -> int:
