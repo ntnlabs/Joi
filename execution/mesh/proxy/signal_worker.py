@@ -552,7 +552,11 @@ MESH_CLOCK_SKEW_LIMIT_MS = 5 * 60 * 1000
 MESH_CLOCK_SKEW_STRIKES = 2
 CLOCK_SKEW_EXIT_CODE = UNLINKED_EXIT_CODE
 CLOCK_SKEW_FLUSH_SECONDS = 1  # after a send in progress has finished, the sender records it in this time
-_clock_strikes = 0  # envelopes off in a row (receive loop only)
+_clock_strikes = 0  # envelopes off in a row (under _cli_lock)
+# Mesh-clock checks start here (mesh clock, ms): BACKLOG_SETTLE_SECONDS after the current signal-cli
+# process was ready, set on EVERY start (bring-up and watchdog restart), when the strikes go back to
+# 0 too. None while a start is under way. Separate from _cli_started_at_ms (the bring-up's backlog rule).
+_clock_check_from_ms: Optional[int] = None
 # Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", "clock_skew", or
 # "signal_cli_failed" (signal-cli did not start after Joi's push; Joi treats it as a stop)
 _shutdown_reason = "stop"
@@ -619,8 +623,15 @@ def _notify_outbound_state(item: Dict[str, Any], state: str, extra: Dict[str, An
 
 
 def _flush_for_stale_joi() -> None:
-    """Joi went stale: forget everything queued for it and pause signal-cli (senders' phones then
-    show "not delivered"); Joi's next config push starts it again, then "up" follows."""
+    """Joi went stale: drop the queued messages and pause signal-cli (senders' phones then show
+    "not delivered"); Joi's next config push starts it again, then "up" follows.
+
+    Status pushes (sent/delivered/read/failed) are kept, in order: they are signed at each attempt,
+    so they reach Joi once her config push brings the key back, ahead of the new "up". Without
+    them Joi would resend messages that already went out. Only
+    lifecycle pushes are dropped: a pending "up" carries the old epoch and would make Joi resend
+    what mesh accepts in the new one. The notifier's bounds (1000 pushes, 15 min each) still hold.
+    """
     global _outbound_epoch, _up_pending, _joi_quiet_since_ms, _cli_want, _cli_pauses
     with _cli_lock:
         # The pause first, in one step with the values "up" carries: a bring-up about to push "up"
@@ -631,10 +642,11 @@ def _flush_for_stale_joi() -> None:
         _outbound_epoch = uuid.uuid4().hex
         with _up_pending_lock:
             _up_pending = True
+        # In the same step, so the next bring-up's "up" (new epoch) can never be among them
+        dropped_pushes = _status_notifier.clear(LIFECYCLE_PATH) if _status_notifier is not None else 0
         _wake_cli_worker_locked()  # signal-cli stops gracefully in the worker
-    dropped_pushes = _status_notifier.clear() if _status_notifier is not None else 0
     dropped_messages = _outbound_queue.clear()
-    logger.warning("Joi stale: flushed notifier and outbound queue, pausing signal-cli", extra={
+    logger.warning("Joi stale: flushed outbound queue and lifecycle pushes, pausing signal-cli", extra={
         "dropped_pushes": dropped_pushes,
         "dropped_messages": len(dropped_messages),
         "action": "stale_flush",
@@ -787,7 +799,7 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
     exit 1, so systemd starts mesh fresh.
     """
     global _rpc, _cli_state, _backlog_drop, _cli_started_at_ms, _missed, _missed_reported, _backlog_counts
-    global _clock_strikes
+    global _clock_strikes, _clock_check_from_ms
 
     def cancelled() -> bool:
         return _shutting_down.is_set() or _cli_pauses != pauses
@@ -816,6 +828,7 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
                 _missed, _missed_reported = {}, False
                 _backlog_counts = {"message": 0, "receipt": 0, "typing": 0, "other": 0}
                 _clock_strikes = 0
+                _clock_check_from_ms = _cli_started_at_ms + BACKLOG_SETTLE_SECONDS * 1000
                 _cli_state = "running"
             with _rpc_lock:
                 _rpc = rpc
@@ -964,30 +977,34 @@ def _check_mesh_clock(raw: Dict[str, Any]) -> None:
     MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good; any envelope within it resets the count, and one
     without a delivery time neither counts nor resets.
 
-    The start burst (the first BACKLOG_SETTLE_SECONDS after signal-cli was ready) is not judged:
-    there signal-cli re-emits the cached envelopes it retries at every start, with their original,
-    old delivery time. Nor is an envelope that carries attachments: signal-cli downloads them
-    before handing it over, which can take minutes on a slow link. Receipts, typing and messages
-    without attachments are the clock probes.
+    The start burst of every signal-cli start (bring-up or watchdog restart: until
+    _clock_check_from_ms) is not judged: there signal-cli re-emits the cached envelopes it retries
+    at every start, with their original, old delivery time. Nor is an envelope that carries
+    attachments (signal-cli downloads them before handing it over, which can take minutes on a slow
+    link), nor one that carries an "exception" (signal-cli could not decrypt it, or the sender's
+    identity is untrusted: it may be a retried one). Receipts, typing and messages without
+    attachments are the clock probes.
     """
     global _clock_strikes
+    if raw.get("exception") is not None:
+        return
     envelope = _as_dict(raw.get("envelope"))
     delivered = _positive_ms(envelope.get("serverDeliveredTimestamp"))
     if delivered is None or _carries_attachments(envelope):
         return
     now = _now_ms()
-    with _cli_lock:
-        started_at = _cli_started_at_ms
-    if now < started_at + BACKLOG_SETTLE_SECONDS * 1000:
-        return
-    offset_ms = now - delivered
-    if abs(offset_ms) <= MESH_CLOCK_SKEW_LIMIT_MS:
-        _clock_strikes = 0
-        return
-    _clock_strikes += 1
-    if _clock_strikes < MESH_CLOCK_SKEW_STRIKES:
+    with _cli_lock:  # a watchdog restart resets the count: one step with it
+        if _clock_check_from_ms is None or now < _clock_check_from_ms:
+            return
+        offset_ms = now - delivered
+        if abs(offset_ms) <= MESH_CLOCK_SKEW_LIMIT_MS:
+            _clock_strikes = 0
+            return
+        _clock_strikes += 1
+        strikes = _clock_strikes
+    if strikes < MESH_CLOCK_SKEW_STRIKES:
         logger.warning("Mesh clock looks off against Signal's delivery time", extra={
-            "offset_seconds": offset_ms // 1000, "envelopes": _clock_strikes, "action": "clock_skew_suspect"})
+            "offset_seconds": offset_ms // 1000, "envelopes": strikes, "action": "clock_skew_suspect"})
         return
     _stop_for_clock_skew(offset_ms)
 
@@ -1115,11 +1132,17 @@ def _start_signal_cli() -> JsonRpcStdioClient:
 
 def _restart_signal_cli() -> bool:
     """
-    Restart signal-cli subprocess.
+    Restart signal-cli subprocess (watchdog, under _rpc_lock).
+
+    The old process gets the same graceful stop as on shutdown (SIGTERM, SIGKILL only after
+    SIGNAL_CLI_STOP_SECONDS). A new start's burst of re-emitted cached envelopes is not judged by
+    the mesh-clock check: it starts again once the new process answers (_clock_check_from_ms),
+    with the strike count back at 0. signal-cli's error texts are never logged (they can carry
+    phone numbers): error types and codes only.
 
     Returns True if restart succeeded, False otherwise.
     """
-    global _rpc, _rpc_restart_count, _rpc_healthy
+    global _rpc, _rpc_restart_count, _rpc_healthy, _clock_check_from_ms, _clock_strikes
 
     with _rpc_lock:
         _rpc_restart_count += 1
@@ -1136,12 +1159,13 @@ def _restart_signal_cli() -> bool:
             "max_attempts": MAX_RESTART_ATTEMPTS
         })
 
-        # Close old client if exists
+        # Close old client if exists (graceful: an unresponsive one gets the full wait before SIGKILL)
         if _rpc:
             try:
-                _rpc.close()
+                _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
             except Exception as e:
-                logger.warning("Error closing old signal-cli", extra={"error": str(e)})
+                logger.warning("Error closing old signal-cli", extra={
+                    "error_type": type(e).__name__, "action": "restart_close_error"})
 
         # Wait before restart
         time.sleep(RESTART_COOLDOWN_SECONDS)
@@ -1150,22 +1174,30 @@ def _restart_signal_cli() -> bool:
             logger.warning("Shutting down or paused - signal-cli not restarted", extra={"action": "restart_skipped"})
             return False
 
+        with _cli_lock:  # the new process's start burst is not judged; its count starts at 0
+            _clock_check_from_ms = None
+            _clock_strikes = 0
         try:
             _rpc = _start_signal_cli()
 
             # Verify it's responding
             result = _rpc.call("listAccounts", {}, timeout=10.0)
             if "error" in result:
-                logger.error("signal-cli restart failed health check", extra={"error": result["error"]})
+                err = result["error"]
+                logger.error("signal-cli restart failed health check", extra={
+                    "code": err.get("code") if isinstance(err, dict) else None, "action": "restart_failed_check"})
                 _rpc_healthy = False
                 return False
 
+            with _cli_lock:
+                _clock_check_from_ms = _now_ms() + BACKLOG_SETTLE_SECONDS * 1000
             logger.info("signal-cli restarted successfully", extra={"action": "restart_success"})
             _rpc_healthy = True
             return True
 
         except Exception as e:
-            logger.error("signal-cli restart failed", extra={"error": str(e)})
+            logger.error("signal-cli restart failed", extra={
+                "error_type": type(e).__name__, "action": "restart_error"})
             _rpc_healthy = False
             return False
 
