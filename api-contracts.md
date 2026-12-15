@@ -500,6 +500,10 @@ All four keys are always present. Joi answers:
 Mesh retries a push on a timeout (5 s per attempt), 5xx, 401, 403, 408 and 429, every 10 s while
 Joi counts as alive, and gives up on it after 15 min. On any other 4xx it drops the push at once.
 That is why Joi answers 200 for everything except a malformed body. Pushes keep their order.
+When Joi goes quiet, mesh's staleness flush keeps the pending state pushes (nothing is attempted
+while it holds no key; each attempt is signed anew) and drops only the pending lifecycle pushes
+(an old `up` would carry the old epoch). Joi's next config push brings the key back, and the kept
+pushes reach her ahead of the new `up`, so a message that went out is not resent.
 
 ### 3.6 Lifecycle Push: mesh -> joi
 
@@ -539,8 +543,11 @@ knows.
 ```
 
 Joi marks mesh offline and the listed rows `dropped` (a row that already reached `sent` stays).
-Reasons `signal_unlinked` and `clock_skew` mean mesh stopped for good and needs a person; every
-other reason is treated as `stop`.
+Reasons `signal_unlinked` and `clock_skew` mean mesh stopped for good and needs a person (Joi logs
+an ERROR); every other reason is treated as `stop`. A `clock_skew` push only reaches Joi when her
+HMAC check accepts it: if only mesh's clock is off by more than Joi's timestamp tolerance (5 min by
+default, `JOI_HMAC_TIMESTAMP_TOLERANCE_MS`), Joi rejects the push and shows mesh as `unreachable`
+(after 2 missed keep-alives) instead.
 
 Joi's answers: 200 `{"status": "ok"}`; 400 `invalid_json` (body is not a JSON object), 400
 `invalid_epoch` (`up` without a non-empty string `epoch`), 400 `invalid_unsent` (`shutting_down`

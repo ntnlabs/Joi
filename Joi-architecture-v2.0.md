@@ -634,6 +634,8 @@ Recorded so v3 can address them deliberately:
    only verifies that signal-cli answers RPC calls. An unlinked device still
    answers, so `/health` reports healthy while nothing is delivered. At
    startup the condition is logged only as a warning.
+   **Fixed on `main` after v2.0:** mesh detects the unlink (at startup, on a send, and by
+   the watchdog), logs one CRITICAL line, tells Joi and stops with exit 78.
 3. **Failed proactive sends are silent.** See `wind-architecture-v2.md`,
    "Known v1 gaps".
    **Fixed on `main` after v2.0:** Wind and wake-up messages go through the

@@ -10,7 +10,11 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
    `git fetch --prune --prune-tags` and `git reset --hard origin/main` if a plain pull complains),
    then `sudo systemctl restart joi-api`. Check that replies still go out: send a message and see
    the answer arrive. While mesh is still the old version, Joi's log shows the legacy `ok` answer
-   and the message goes straight to `sent`.
+   and the message goes straight to `sent`. The owner's "I'm back" comes after this restart, once
+   mesh is ready.
+   Until mesh is updated, the old mesh logs config-hash mismatches and Joi pushes the config again
+   every 10 minutes (the new config carries fields the old mesh does not know). This is harmless
+   and ends once mesh is updated.
 2. **Then mesh.** On the mesh VM: pull, copy the unit again
    (`sudo cp /opt/joi/execution/mesh/proxy/systemd/mesh-signal-worker.service /etc/systemd/system/`;
    an install with a symlink skips the copy), `sudo systemctl daemon-reload`, then
@@ -19,7 +23,9 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
    - Mesh log (`journalctl -u mesh-signal-worker`): "Waiting for config push from Joi", then
      "Joi is alive: starting signal-cli" (after Joi's config push), "signal-cli ready: receiving"
      and "signal-cli up for Joi: up pushed".
-   - Joi log (`journalctl -u joi-api`): the lifecycle `up` (`mesh_up`) and the owner's "I'm back".
+   - Joi log (`journalctl -u joi-api`): the lifecycle `up` (`mesh_up`). No "I'm back" is expected
+     here: the owner got it after the Joi restart in step 1. A mesh restart under 15 minutes sends
+     none; a longer one only to people whose waiting messages it dropped.
    - Send a message: Joi's log shows `queued`, then `sent`, then `delivered`.
 
 A mesh exit code 78 afterwards is a Signal unlink or a wrong clock, not a failed deploy; see

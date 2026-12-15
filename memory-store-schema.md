@@ -761,7 +761,7 @@ CREATE TABLE joi_alerts (
 
 **Behavior:**
 - `code_update`: no longer added at startup; the owner now hears about an update as a fact line of her "I'm back" message (outbox kind `back_online`). Old pending rows of this kind are still delivered
-- `tamper`: added by tamper detection, which first sends the owner a plain-text message (no LLM; the send gets at most 2 s) and then stops the service; the service does not restart by itself (exit 78). If that send fails, the alert goes out after a manual restart
+- `tamper`: added by tamper detection, which first sends the owner a plain-text message (no LLM; the send gets at most 2 s) and then stops the service; the service does not restart by itself (exit 78). If that send fails, or mesh loses it before it is sent, the alert goes out after a manual restart, in past tense (the stop-time text is never sent again)
 - Highest priority: the scheduler delivers pending alerts right after the startup config push and then first thing every tick, ignoring quiet hours and Wind snooze and bypassing the outbound rate limit; several pending alerts become one message
 - The message is written by the conversation's model in Joi's voice, opening with her spider senses tingling, with plain text as fallback; stored in `messages` with the `[JOI-ALERT]` prefix
 - Never holds commit messages or file contents; logs record alert kinds only
@@ -782,7 +782,7 @@ CREATE TABLE outbox (
     recipient_transport_id TEXT NOT NULL,
     reply_to               TEXT,
     text                   TEXT NOT NULL,      -- exactly what was handed to mesh
-    meta                   TEXT,               -- JSON: base_text, first_created_at, resend_of, Wind scores, ...
+    meta                   TEXT,               -- JSON: base_text, first_created_at, resend_of, due_local, due_at_ms, Wind scores, ...
     state                  TEXT NOT NULL,
     mesh_epoch             TEXT,               -- epoch from mesh's 202 answer
     signal_timestamp       INTEGER,            -- from the sent push
@@ -805,7 +805,7 @@ CREATE INDEX idx_outbox_unrecorded_notice ON outbox(conversation_id)
 
 | State | Meaning |
 |-------|---------|
-| `unsent` | Joi could not hand it to mesh (or has not yet). The outbox re-posts it with the same id each tick for 30 minutes, then marks it `dropped`. Wind and wake-up rows are never re-posted |
+| `unsent` | Joi could not hand it to mesh (or has not yet). The outbox re-posts it with the same id each tick for 30 minutes, then marks it `dropped`. Wind and wake-up rows are never re-posted; a `tamper` row (written right before Joi stopped) becomes `failed` instead |
 | `queued` | Mesh answered 202 |
 | `stalled` | Mesh pushed that it has not sent it after 60 s; it keeps trying |
 | `sent` | Signal accepted it (`signal_timestamp` set). A legacy mesh answer `ok` goes straight here |
@@ -822,11 +822,19 @@ CREATE INDEX idx_outbox_unrecorded_notice ON outbox(conversation_id)
   `delivered` or `read`; `sent_handled_at` is the claim. Until then nothing of that message is in
   the history. `has_wind_in_flight()` (the Wind gate) uses the same column.
 - Resend on mesh's `up` (or a keep-alive recovery for `dropped` rows only): `reply`, `reaction`,
-  `command`, `reminder`, `note_reminder`, `alert` and `tamper` go out again as a new row, `wind`,
-  `wakeup`, `back_online` and `offline_notice` are marked `dropped` and not resent. A message
-  held less than 15 minutes (counted from the first copy, `meta.first_created_at`) goes out
+  `command`, `reminder`, `note_reminder` and `alert` go out again as a new row, `wind`,
+  `wakeup`, `back_online` and `offline_notice` are marked `dropped` and not resent. A `tamper`
+  row is never resent (its text speaks of the stop as happening now): it becomes `failed`, and the
+  pending `tamper` alert goes out in past tense. The claim (old row `resent`) and the new row are
+  one transaction (`claim_resend()`): a DB error rolls both back, so a lost message is never
+  claimed without its replacement. A message
+  held less than 15 minutes (counted from the first copy, `meta.first_created_at`; for a reminder
+  from its due time, `meta.due_at_ms`, when known) goes out
   unchanged; from 15 minutes on it gets a `[Delayed ...]` label naming the time held (not for
-  `alert`/`tamper`). A message first sent more than 72 hours ago becomes `failed`; this check runs before the kind check, so `wind`, `wakeup`, `back_online` and `offline_notice` rows also become `failed` (not `dropped`) past 72 hours.
+  `alert`). A message first sent more than 72 hours ago becomes `failed`; this check runs before the kind check, so `wind`, `wakeup`, `back_online` and `offline_notice` rows also become `failed` (not `dropped`) past 72 hours.
+- A `reminder` or `note_reminder` that fires 15 minutes or more after its due time (held while
+  mesh was offline, or while Joi was down) gets the same label in its first copy; `meta.base_text`
+  stays the unlabelled text, so a later resend carries one label.
 
 ---
 
