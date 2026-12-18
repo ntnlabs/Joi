@@ -228,6 +228,7 @@ ns = {
     # final fix wave: the label shared with the scheduler (F6) and the one DB-error policy (F3/F5)
     "delay_label": getattr(sched_mod, "delay_label", None),
     "handle_db_error": getattr(store_mod, "handle_db_error", None),
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
     "_DB_ERRORS": getattr(store_mod, "DB_ERRORS", (sqlite3.DatabaseError,)),
 }
 exec(compile(ast.Module(body=vars_ + fns, type_ignores=[]), SERVER, "exec"), ns)

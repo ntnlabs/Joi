@@ -138,7 +138,8 @@ for _name in ("get_state", "set_state", "add_alert", "get_pending_alerts", "set_
               "get_outbox_in_states", "has_wind_in_flight", "drop_stale_in_flight", "claim_sent_actions",
               "get_unrecorded_sent", "get_alert_outbox", "store_message", "update_translated_text",
               "get_unrecorded_notices",  # Task 13
-              "claim_resend"):  # final fix wave F3: claim + replacement row in one transaction
+              "claim_resend",  # final fix wave F3: claim + replacement row in one transaction
+              "set_states"):  # Task 15: the mesh offline state changes in one transaction
     _fn = getattr(MemoryStore, _name, None)
     if _fn is not None:
         setattr(Mem, _name, _locked(_fn))
@@ -295,6 +296,7 @@ ns = {
     "db_shutdown_begun": lambda: shutdown_marks.append("db_shutdown_begun"),
     # final fix wave: the one DB-error policy (F5) and the label shared with the scheduler (F6)
     "handle_db_error": store_mod.handle_db_error,
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
     "delay_label": sched_mod.delay_label,
 }
 shutdown_marks = []
@@ -876,7 +878,7 @@ def test_uvicorn_graceful_timeout_below_stop_timeout():
     stop_timeout = int(m.group(1)) if m else 90
     join = consts.get("KEEPALIVE_JOIN_SECONDS", 0)
     budget = (graceful or 0) + join + 5 + 5  # + scheduler.stop and message_queue.stop joins (5 s each)
-    check("F8: uvicorn.run has timeout_graceful_shutdown = 60", graceful == 60, str(graceful))
+    check("F8/T15: uvicorn.run has timeout_graceful_shutdown = 45", graceful == 45, str(graceful))
     check("F8: graceful + keep-alive join + scheduler/queue joins stay under TimeoutStopSec",
           graceful is not None and budget < stop_timeout, f"budget={budget} stop={stop_timeout}")
 

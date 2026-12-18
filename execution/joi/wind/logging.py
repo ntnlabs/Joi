@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
+from memory.store import delete_in_batches
+
 logger = logging.getLogger("joi.wind.logging")
 
 
@@ -282,14 +284,7 @@ class WindDecisionLogger:
         """
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
-        conn = self._connect()
-        cursor = conn.execute(
-            "DELETE FROM wind_decision_log WHERE timestamp < ?",
-            (cutoff,)
-        )
-        conn.commit()
-
-        deleted = cursor.rowcount
+        deleted = delete_in_batches(self._connect(), "wind_decision_log", "timestamp < ?", (cutoff,))
         if deleted > 0:
             logger.info("Cleaned up wind decision logs", extra={"count": deleted, "days": days})
         return deleted

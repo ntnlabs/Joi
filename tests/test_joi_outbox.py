@@ -114,6 +114,7 @@ ns = {
     "wind_orchestrator": SimpleNamespace(record_outbound=lambda cid: recorded.append(cid)),
     # final fix wave F5: the one DB-error policy
     "handle_db_error": getattr(store_mod, "handle_db_error", None),
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
     "_DB_ERRORS": getattr(store_mod, "DB_ERRORS", (sqlite3.DatabaseError,)),
 }
 if fns:
@@ -324,7 +325,8 @@ def t_call_sites():
 def t_db_errors():
     """F5: a DB error in _send_to_mesh's outbox writes stops Joi (exit 78) instead of raising into the
     scheduler's broad excepts (which would send again with a new id). After shutdown began, a
-    closed connection is not fatal; "database is locked" stays fatal, one switch in the store."""
+    closed connection is not fatal. Task 15: "database is locked" is skipped (warning), and fatal only
+    once locks have failed for 10 minutes (test_db_locks.py covers the tiers)."""
     import logging as _lg
     exits = []
     real_exit, real_sleep = os._exit, time.sleep
@@ -365,17 +367,19 @@ def t_db_errors():
         check("F5: state write after mesh queued it fails -> exit 78; True (mesh has it, no second copy)",
               exits == [78] and r is True and client.posts[-1]["message_id"] == "db-2", f"{r} exits={exits}")
         Mem.set_outbox_state = real_set
-        # the one switch: "database is locked" is fatal for now
+        # Task 15: a lock is skipped (nothing posted, False); stuck for 10 minutes it is fatal
         exits.clear()
+        store_mod._locked_since = None
+        n = len(client.posts)
         Mem.add_outbox = boom(sqlite3.OperationalError("database is locked"))
         r = attempt("db-3")
-        check("F5: database is locked -> fatal for now (DB_LOCKED_IS_FATAL True)",
-              getattr(store_mod, "DB_LOCKED_IS_FATAL", None) is True and exits == [78] and r is False, f"{r} exits={exits}")
+        check("F5/T15: database is locked -> skipped, not fatal; nothing posted, False",
+              exits == [] and r is False and len(client.posts) == n, f"{r} exits={exits}")
         exits.clear()
-        store_mod.DB_LOCKED_IS_FATAL = False
+        store_mod._locked_since = time.monotonic() - store_mod.DB_LOCKED_FATAL_AFTER_SECONDS - 1
         r = attempt("db-4")
-        check("F5: the switch flipped -> locked is skipped, not fatal", exits == [] and r is False, f"{r} exits={exits}")
-        store_mod.DB_LOCKED_IS_FATAL = True
+        check("F5/T15: locked for 10 minutes -> exit 78", exits == [78] and r is False, f"{r} exits={exits}")
+        store_mod._locked_since = None
         # a closed connection: fatal before shutdown, not after
         exits.clear()
         Mem.add_outbox = boom(sqlite3.ProgrammingError("Cannot operate on a closed database."))
@@ -397,8 +401,7 @@ def t_db_errors():
         closing = getattr(store_mod, "_db_closing", None)
         if closing is not None:
             closing.clear()
-        if hasattr(store_mod, "DB_LOCKED_IS_FATAL"):
-            store_mod.DB_LOCKED_IS_FATAL = True
+        store_mod._locked_since = None
 
 
 for nm, f in [("queued", t_queued), ("legacy", t_legacy), ("conn", t_conn_error), ("wind", t_wind),

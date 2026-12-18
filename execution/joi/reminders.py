@@ -9,7 +9,9 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from memory.store import delete_in_batches
 
 logger = logging.getLogger("joi.reminders")
 
@@ -71,6 +73,23 @@ def parse_recurrence_interval(recurrence: str) -> Optional[timedelta]:
     if unit == "m":
         return timedelta(minutes=n)
     return None
+
+
+def latest_occurrence(due_at: datetime, interval: timedelta, now: datetime) -> Tuple[datetime, int]:
+    """The most recent occurrence of a recurring reminder at or before now, and how many older
+    occurrences it skips (missed while Joi was down or mesh offline). (due_at, 0) when not past."""
+    if interval <= timedelta(0) or due_at >= now:
+        return due_at, 0
+    skipped = int((now - due_at) // interval)
+    return due_at + skipped * interval, skipped
+
+
+def next_future_occurrence(due_at: datetime, interval: timedelta, now: datetime) -> datetime:
+    """The first occurrence after now (at least one interval after due_at)."""
+    nxt = due_at + interval
+    if interval > timedelta(0) and nxt <= now:
+        nxt += ((now - nxt) // interval + 1) * interval
+    return nxt
 
 
 class ReminderManager:
@@ -269,17 +288,10 @@ class ReminderManager:
         if retention_days <= 0:
             return 0
         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
-        conn = self._connect()
-        cursor = conn.execute(
-            """
-            DELETE FROM reminders
-            WHERE status IN ('fired', 'expired', 'cancelled')
-              AND created_at < ?
-            """,
-            (_fmt_dt(cutoff),),
+        count = delete_in_batches(
+            self._connect(), "reminders",
+            "status IN ('fired', 'expired', 'cancelled') AND created_at < ?", (_fmt_dt(cutoff),),
         )
-        conn.commit()
-        count = cursor.rowcount
         if count:
             logger.info("Purged old reminders", extra={"count": count, "retention_days": retention_days})
         return count

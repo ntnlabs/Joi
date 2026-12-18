@@ -11,9 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 # DB errors from either driver (sqlcipher3's classes are not stdlib subclasses) and the one policy
-# for them (memory/store.py: exit 78, except a closed store during a clean stop)
-from memory.store import DB_ERRORS as _DB_ERRORS, duration_label, handle_db_error
-from reminders import parse_recurrence_interval
+# for them (memory/store.py: a lock is skipped, or waited out where a skip would lose data
+# (db_wait_on_lock); a lock stuck for 10 minutes and any other DB error: exit 78)
+from memory.store import DB_ERRORS as _DB_ERRORS, db_wait_on_lock, duration_label, handle_db_error
+from reminders import latest_occurrence, next_future_occurrence, parse_recurrence_interval
 
 logger = logging.getLogger("joi.api.scheduler")
 
@@ -1018,13 +1019,14 @@ class Scheduler:
         Runs on the scheduler thread (drain, legacy "ok" at the send) and on the inbound path
         (record_sent_for_conversation), under _sent_actions_lock. The first arrival at sent,
         delivered or read wins (a receipt can overtake the sent push; a late sent after dropped
-        counts too). A DB error stops Joi (handle_db_error, exit 78: a half-written record with the
-        claim taken must not go unnoticed); any other error is logged and not retried, the claim is
-        already taken. Logs ids only. True when this call recorded the message.
+        counts too). A lock is waited out (db_wait_on_lock): a record skipped once its claim is taken
+        would never be retried. Any other DB error stops Joi (handle_db_error, exit 78: a half-written
+        record with the claim taken must not go unnoticed); any other error is logged and not retried,
+        the claim is already taken. Logs ids only. True when this call recorded the message.
         """
         if not self._memory:
             return False
-        with self._sent_actions_lock:
+        with self._sent_actions_lock, db_wait_on_lock():
             kind = None
             try:
                 row = self._memory.get_outbox(message_id)
@@ -1549,6 +1551,10 @@ class Scheduler:
 
         One that fires 15 min or more after its due time (held while mesh was offline, or while
         Joi was down) carries the resend's label, counted from the due time at the pass's start.
+        A recurring one that missed several occurrences fires once, for the latest (with its label);
+        the older ones are skipped (logged as a count) and the next due time is the first future
+        occurrence. Once sent, its records wait out a lock (db_wait_on_lock): a skipped mark_fired
+        would send it again.
         """
         if not self._reminder_manager or not self._generate_reminder_message:
             return
@@ -1565,6 +1571,14 @@ class Scheduler:
             try:
                 # Determine recurrence context for prompt
                 is_recurring = bool(reminder.recurrence)
+                # Recurring and missed more than once (downtime): only the latest occurrence fires
+                interval = parse_recurrence_interval(reminder.recurrence) if reminder.recurrence else None
+                due_at, skipped = reminder.due_at, 0
+                if interval and due_at:
+                    if due_at.tzinfo is None:
+                        due_at = due_at.replace(tzinfo=timezone.utc)
+                    due_at, skipped = latest_occurrence(
+                        due_at, interval, datetime.fromtimestamp(tick_ms / 1000, timezone.utc))
 
                 # Generate reminder message (via MessageQueue so user messages get priority)
                 try:
@@ -1617,7 +1631,7 @@ class Scheduler:
                 message_text = self._translate_if_needed(message_text, reminder.conversation_id)
                 # Late (held by the offline gate or Joi's downtime): the resend's label; base_text stays
                 # unlabelled and due_at_ms is kept, so a resend counts from the due time with one label
-                label, due_local, due_ms = self._late_label("reminder", reminder.due_at, reminder.conversation_id, tick_ms)
+                label, due_local, due_ms = self._late_label("reminder", due_at, reminder.conversation_id, tick_ms)
 
                 success = self._send_to_mesh(
                     recipient_id="owner",
@@ -1633,25 +1647,28 @@ class Scheduler:
                 if success:
                     message_id = str(uuid.uuid4())
 
-                    self._memory.store_message(
-                        message_id=message_id,
-                        direction="outbound",
-                        content_type="text",
-                        content_text=f"[JOI-REMINDER] {label}{message_text}",
-                        timestamp=int(time.time() * 1000),
-                        conversation_id=reminder.conversation_id,
-                    )
+                    with db_wait_on_lock():
+                        self._memory.store_message(
+                            message_id=message_id,
+                            direction="outbound",
+                            content_type="text",
+                            content_text=f"[JOI-REMINDER] {label}{message_text}",
+                            timestamp=int(time.time() * 1000),
+                            conversation_id=reminder.conversation_id,
+                        )
 
-                    if message_text != original_en:
-                        self._memory.update_translated_text(message_id, f"[JOI-REMINDER] {label}{original_en}")
+                        if message_text != original_en:
+                            self._memory.update_translated_text(message_id, f"[JOI-REMINDER] {label}{original_en}")
 
-                    # Mark fired then reschedule if recurring
-                    self._reminder_manager.mark_fired(reminder.id)
-                    if reminder.recurrence:
-                        interval = parse_recurrence_interval(reminder.recurrence)
-                        if interval and reminder.due_at:
-                            new_due = reminder.due_at + interval
-                            self._reminder_manager.reschedule(reminder.id, new_due)
+                        # Mark fired then reschedule if recurring: the first occurrence still to come
+                        self._reminder_manager.mark_fired(reminder.id)
+                        if interval and due_at:
+                            self._reminder_manager.reschedule(
+                                reminder.id, next_future_occurrence(due_at, interval, datetime.now(timezone.utc)))
+                    if skipped:
+                        logger.info("Reminder: older missed occurrences skipped", extra={
+                            "reminder_id": reminder.id, "skipped": skipped, "action": "reminder_catch_up",
+                        })
 
                     # If Wind fired recently, push cooldown so user has 30 min to reply
                     if self._wind_orchestrator:
@@ -1732,17 +1749,18 @@ class Scheduler:
                 )
 
                 if success:
-                    if self._memory:
-                        message_id = str(uuid.uuid4())
-                        self._memory.store_message(
-                            message_id=message_id,
-                            direction="outbound",
-                            content_type="text",
-                            content_text=f"[JOI-NOTE-REMINDER] {label}{message_text}",
-                            timestamp=int(time.time() * 1000),
-                            conversation_id=note.conversation_id,
-                        )
-                    self._note_manager.clear_remind_at(note.id)
+                    with db_wait_on_lock():  # a skipped clear would send it again
+                        if self._memory:
+                            message_id = str(uuid.uuid4())
+                            self._memory.store_message(
+                                message_id=message_id,
+                                direction="outbound",
+                                content_type="text",
+                                content_text=f"[JOI-NOTE-REMINDER] {label}{message_text}",
+                                timestamp=int(time.time() * 1000),
+                                conversation_id=note.conversation_id,
+                            )
+                        self._note_manager.clear_remind_at(note.id)
                     logger.info("Note reminder sent", extra={
                         "note_id": note.id,
                         "conversation_id": note.conversation_id,

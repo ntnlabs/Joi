@@ -210,6 +210,7 @@ ns = {
     "_get_mesh_client": lambda: client,
     "memory": mem,
     "wind_orchestrator": orch,
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
 }
 exec(compile(ast.Module(body=vars_ + fns, type_ignores=[]), SERVER, "exec"), ns)
 real_send = ns["_send_to_mesh"]
