@@ -142,11 +142,14 @@ def write_txn(conn):
     front, as a read-then-write must: in WAL a deferred one that read first gets BUSY at once),
     COMMIT when the block ends, ROLLBACK on any error, so no lock outlives a failure.
 
-    Nested in an open transaction it joins that one (the outer block commits).
+    Never nested and never joins: a transaction already open on entry was leaked by an earlier
+    step on this thread (it would keep the write lock through whatever comes next), so it is
+    logged and rolled back first.
     """
     if conn.in_transaction:
-        yield conn
-        return
+        logger.error("DB transaction left open on this thread's connection: rolled back", extra={
+            "action": "db_txn_leaked"})
+        conn.rollback()
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
@@ -171,21 +174,27 @@ def delete_in_batches(conn, table: str, where: str, params: tuple = ()) -> int:
 
 
 class _Connection(sqlite3.Connection):
-    """A store connection: never keeps a transaction after a lock error, and waits locks out in
-    the wait tier.
+    """A store connection: never keeps a transaction after a failed first write or a lock error,
+    and waits locks out in the wait tier.
 
-    Python's sqlite3 leaves the implicit transaction open when a write fails with "database is
-    locked". The thread's next read would then take a snapshot inside it, and every later write
-    on the connection fails at once (WAL cannot upgrade a stale snapshot), with no busy wait.
-    So a lock error rolls back first, then counts towards the 10-minute rule.
+    Python's sqlite3 opens the implicit transaction before the write runs and leaves it open when
+    the write fails. After "database is locked" the thread's next read would take a snapshot
+    inside it, and every later write on the connection fails at once (WAL cannot upgrade a stale
+    snapshot), with no busy wait. After any other error on the first write (an IntegrityError) it
+    keeps the write lock until something commits. So a lock error always rolls back (then counts
+    towards the 10-minute rule), and so does any error on the statement that opened the
+    transaction (nothing was written in it yet).
     """
 
-    def _on_locked(self, exc: BaseException, fresh: bool) -> bool:
-        """Roll back; True when the statement is to be tried again (wait tier, nothing written yet)."""
+    def _rollback_quietly(self) -> None:
         try:
             self.rollback()
         except DB_ERRORS:
             pass
+
+    def _on_locked(self, exc: BaseException, fresh: bool) -> bool:
+        """Roll back; True when the statement is to be tried again (wait tier, nothing written yet)."""
+        self._rollback_quietly()
         locked_for = _lock_failed(exc, "db_locked", {})
         if not (fresh and getattr(_wait_tier, "depth", 0)):
             return False
@@ -194,13 +203,21 @@ class _Connection(sqlite3.Connection):
         time.sleep(_LOCK_RETRY_PAUSE_SECONDS)
         return True
 
+    def _failed(self, exc: BaseException, fresh: bool) -> bool:
+        """A statement failed; True when it is to be tried again (a lock in the wait tier)."""
+        if _is_locked(exc):
+            return self._on_locked(exc, fresh)
+        if fresh and self.in_transaction:
+            self._rollback_quietly()  # the failed statement opened it: nothing to keep, no lock held on
+        return False
+
     def execute(self, sql, parameters=(), /):
         while True:
             fresh = not self.in_transaction
             try:
                 return super().execute(sql, parameters)
-            except _OPERATIONAL_ERRORS as exc:
-                if not _is_locked(exc) or not self._on_locked(exc, fresh):
+            except BaseException as exc:
+                if not self._failed(exc, fresh):
                     raise
 
     def executemany(self, sql, seq_of_parameters, /):
@@ -209,8 +226,8 @@ class _Connection(sqlite3.Connection):
             fresh = not self.in_transaction
             try:
                 return super().executemany(sql, rows)
-            except _OPERATIONAL_ERRORS as exc:
-                if not _is_locked(exc) or not self._on_locked(exc, fresh):
+            except BaseException as exc:
+                if not self._failed(exc, fresh):
                     raise
 
     def commit(self):

@@ -87,7 +87,22 @@ def fake_exit(code):
 
 os._exit = fake_exit
 _real_sleep = time.sleep
-time.sleep = lambda secs: None if secs == 1 else _real_sleep(secs)  # skip the 1 s "let the log line out" pause
+exit_sleeps, pauses = [], []
+
+
+def _test_sleep(secs):
+    """Only the 1 s "let the log line out" pause before an exit 78 is skipped; every other sleep
+    (the wait tier's pause between two tries included) really sleeps, and the pauses are recorded."""
+    caller = sys._getframe(1).f_code.co_name
+    if caller in ("_lock_failed", "handle_db_error"):
+        exit_sleeps.append(secs)
+        return
+    if caller == "_on_locked":
+        pauses.append(secs)
+    _real_sleep(secs)
+
+
+time.sleep = _test_sleep
 
 # ---------- a store on a temp WAL file: the real _connect, no sqlite-vec ----------
 store_mod.sqlite_vec = SimpleNamespace(load=lambda conn: None)
@@ -242,6 +257,7 @@ def test_locked_is_skipped_and_retried():
     check("store has the wait tier (db_wait_on_lock)", callable(wait))
     if callable(wait):
         cap.records.clear()
+        pauses.clear()
         b = Blocker().hold(release_after=1.0)
 
         def waited():
@@ -257,6 +273,10 @@ def test_locked_is_skipped_and_retried():
         waits = [r for r in logged(logging.WARNING) if getattr(r, "action", None) == "db_locked_wait"]
         check("wait tier: waiting is logged (ids only)", waits and no_error_text(waits, "database is locked", "hello"),
               str(len(waits)))
+        pause = getattr(store_mod, "_LOCK_RETRY_PAUSE_SECONDS", None)
+        check("wait tier: it really paused (1 s) between tries, once per logged wait",
+              pause == 1.0 and pauses and all(p == pause for p in pauses) and len(pauses) == len(waits),
+              f"pause={pause} pauses={pauses} waits={len(waits)}")
         b = Blocker().hold(release_after=1.0)
         _, err = in_thread(lambda: s.store_message(message_id="in-2", direction="inbound", content_type="text",
                                                    content_text="x", timestamp=1, conversation_id="+1234567890"))
@@ -474,12 +494,20 @@ def test_read_then_write_immediate():
     check("set_states wrote both keys", s.get_state("a") == "1" and s.get_state("b") == "2")
     if callable(write_txn):
         conn = s._connect()
-        with write_txn(conn):
-            conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('outer', '1')")
+        # Fix round 1: write_txn never joins an open transaction; one found on entry is a leak
+        cap.records.clear()
+        conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('leaked', '1')")  # never committed
+        try:
             with write_txn(conn):
-                conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('inner', '1')")
-            still = conn.in_transaction
-        check("write_txn nested: the inner one leaves the commit to the outer", still and not conn.in_transaction)
+                conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('after_leak', '1')")
+            err = None
+        except Exception as e:  # noqa: BLE001
+            err = e
+        leak = [r for r in logged(logging.ERROR) if getattr(r, "action", None) == "db_txn_leaked"]
+        check("write_txn entered with a leaked transaction: ERROR (no text), the leak rolled back, its own write committed",
+              err is None and len(leak) == 1 and no_error_text(leak, "leaked'") and s.get_state("leaked") is None
+              and s.get_state("after_leak") == "1" and not conn.in_transaction, f"{err!r} errors={len(leak)}")
+        conn.rollback()  # (the old code joined the leak and left it open: free the lock for the next checks)
         try:
             with write_txn(conn):
                 conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('rolled', '1')")
@@ -607,6 +635,32 @@ def test_no_write_transaction_across_llm_call():
     res, err = in_thread(bad_update)
     check("wind update_state (bad column) and record_engagement (unknown outcome): no transaction left open",
           res == (False, False, True), f"{res} {err!r}")
+
+    # 2b. Fix round 1: a failed first write (any DB error, not only a lock) leaves no transaction open
+    def failed_first_write():
+        conn = s._connect()
+        conn.execute("INSERT OR REPLACE INTO system_state (key, value) VALUES ('dup', '1')")
+        conn.commit()
+        out = []
+        for label, fn in (
+            ("IntegrityError (execute)", lambda: conn.execute("INSERT INTO system_state (key, value) VALUES ('dup', '2')")),
+            ("IntegrityError (executemany)", lambda: conn.executemany(
+                "INSERT INTO system_state (key, value) VALUES (?, ?)", [("dup", "3")])),
+            ("NOT NULL (execute)", lambda: conn.execute("INSERT INTO system_state (key, value) VALUES ('nn', NULL)")),
+        ):
+            try:
+                fn()
+                raised = None
+            except sqlite3.DatabaseError as e:
+                raised = type(e).__name__
+            out.append((label, raised, conn.in_transaction, b.can_write_now()))
+            conn.rollback()  # (the old code left it open: free the lock for the next case)
+        return out
+    res, err = in_thread(failed_first_write)
+    for label, raised, open_, free in res or []:
+        check(f"failed first write, {label}: raised, no transaction left open, write lock free",
+              raised == "IntegrityError" and open_ is False and free is True, f"{raised} open={open_} free={free}")
+    check("failed first write cases ran", res is not None and len(res) == 3, repr(err))
 
     # 3. Consolidation: each LLM call finds no open write transaction (facts, then the summary)
     try:
