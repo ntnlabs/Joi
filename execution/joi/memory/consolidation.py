@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from .store import MemoryStore, Message
+from .store import MemoryStore, Message, db_wait_on_lock
 
 # Import prompt lookup functions
 # Add parent directory to path for config import
@@ -546,6 +546,7 @@ Corrected JSON:"""
             })
         return results
 
+    @db_wait_on_lock()  # facts and summary are stored as they come: a skipped one would be lost
     def _consolidate_conversation(
         self,
         conversation_id: str,

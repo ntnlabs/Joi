@@ -130,7 +130,8 @@ for _name in ("get_state", "set_state", "add_alert", "get_pending_alerts", "set_
               "get_outbox_in_states", "drop_stale_in_flight", "claim_sent_actions", "get_unrecorded_sent",
               "get_unrecorded_notices", "get_alert_outbox", "store_message", "update_translated_text",
               "get_recent_messages", "_row_to_message",
-              "has_messages_since", "claim_resend"):  # final fix wave F7, F3
+              "has_messages_since", "claim_resend",  # final fix wave F7, F3
+              "set_states"):  # Task 15: the mesh offline state changes in one transaction
     _fn = getattr(MemoryStore, _name, None)
     if _fn is not None:
         setattr(Mem, _name, _locked(_fn))
@@ -411,6 +412,7 @@ ns = {
     "_DB_ERRORS": _DB_ERRORS,
     # final fix wave: the one DB-error policy (F5) and the label shared with the scheduler (F6)
     "handle_db_error": getattr(store_mod, "handle_db_error", None),
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
     "delay_label": getattr(__import__("api.scheduler", fromlist=["x"]), "delay_label", None),
 }
 exec(compile(ast.Module(body=vars_ + fns, type_ignores=[]), SERVER, "exec"), ns)

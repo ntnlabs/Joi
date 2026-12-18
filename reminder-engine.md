@@ -87,7 +87,12 @@ it is fully under Joi's control.
 4. `_send_to_mesh()` — deliver via Signal.
 5. Store outbound message with `[REMINDER]` prefix.
 6. `mark_fired(id)` — sets `status='fired'`, `fired_at=now`.
-7. If recurring: `reschedule(id, due_at + interval)` — sets `status='pending'` with new `due_at`.
+7. If recurring: `reschedule(id, next)` — sets `status='pending'` with the first occurrence still
+   to come (`due_at + interval`, or later if that is already past).
+
+A recurring reminder that missed more than one occurrence (Joi down, or mesh offline) fires once,
+for its most recent missed occurrence, with the delay label of that occurrence. The older ones
+are skipped; only their count is logged (`reminder_catch_up`). Note reminders are one-time.
 
 No engagement tracking, no `mark_sent()`, no lifecycle rules, no Wind state updates.
 

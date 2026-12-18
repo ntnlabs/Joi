@@ -11,6 +11,7 @@ import re
 import sqlite3 as _stdlib_sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -41,10 +42,18 @@ logger = logging.getLogger("joi.memory")
 DB_ERRORS = (_stdlib_sqlite3.DatabaseError, sqlite3.DatabaseError)
 _PROGRAMMING_ERRORS = (_stdlib_sqlite3.ProgrammingError, sqlite3.ProgrammingError)
 _OPERATIONAL_ERRORS = (_stdlib_sqlite3.OperationalError, sqlite3.OperationalError)
-# "database is locked" (another connection held the lock past the busy timeout) is fatal for now,
-# like every other DB error. The one switch: False makes it a skipped operation (logged, Joi goes on).
-DB_LOCKED_IS_FATAL = True
+# A lock means "wait", not "damage". Every connection waits this long for another writer's lock
+# (sqlite's busy timeout); a step that still meets a lock is skipped and retried later, or, where a
+# skip would lose data, tried again in place (db_wait_on_lock). Locks failing without a break for
+# DB_LOCKED_FATAL_AFTER_SECONDS stop Joi (exit 78); every other DB error stops her at once.
+DB_BUSY_TIMEOUT_SECONDS = 15.0
+DB_LOCKED_FATAL_AFTER_SECONDS = 600
+_LOCK_RETRY_PAUSE_SECONDS = 1.0  # wait tier: pause between two tries (each try also waits the busy timeout)
+_PURGE_BATCH_ROWS = 500  # purges delete this many rows per transaction, so other writers get in between
 _db_closing = threading.Event()  # set once the process began its clean stop
+_lock_clock = threading.Lock()
+_locked_since: Optional[float] = None  # monotonic time of the first lock failure since the last commit
+_wait_tier = threading.local()  # depth > 0: this thread waits out locks (db_wait_on_lock)
 
 
 def db_shutdown_begun() -> None:
@@ -52,13 +61,47 @@ def db_shutdown_begun() -> None:
     _db_closing.set()
 
 
-def handle_db_error(exc: BaseException, action: str, **fields: Any) -> None:
-    """The one DB-error policy (integrity over uptime): a CRITICAL log, then os._exit(78).
+def _is_locked(exc: BaseException) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED ("database is locked", "database table is locked")."""
+    return isinstance(exc, _OPERATIONAL_ERRORS) and "locked" in str(exc).lower()
 
-    Not fatal (logged; the caller then abandons what it was doing):
+
+def _lock_failed(exc: BaseException, action: str, fields: Dict[str, Any]) -> float:
+    """Count a lock failure; return how long locks have failed without a commit in between.
+
+    Locks failing for DB_LOCKED_FATAL_AFTER_SECONDS or more: CRITICAL, then os._exit(78).
+    """
+    global _locked_since
+    now = time.monotonic()
+    with _lock_clock:
+        if _locked_since is None:
+            _locked_since = now
+        locked_for = now - _locked_since
+    if locked_for >= DB_LOCKED_FATAL_AFTER_SECONDS:
+        logger.critical("DB locked for 10 minutes - SHUTTING DOWN", extra={
+            "error_type": type(exc).__name__, "action": action, "locked_for_s": int(locked_for), **fields})
+        time.sleep(1)  # let the log line out
+        os._exit(78)
+    return locked_for
+
+
+def _lock_cleared() -> None:
+    """A write transaction committed: the database is not stuck, the 10-minute clock stops."""
+    global _locked_since
+    if _locked_since is not None:
+        with _lock_clock:
+            _locked_since = None
+
+
+def handle_db_error(exc: BaseException, action: str, **fields: Any) -> None:
+    """The one DB-error policy (integrity over uptime).
+
+    - "database is locked" (another writer held the lock past the 15 s busy wait): a warning, and
+      the caller skips the step; the next tick or message retries it. Locks failing without a
+      break for 10 minutes: CRITICAL, then os._exit(78).
     - a ProgrammingError from a closed connection once db_shutdown_begun() was called (a thread
-      still at work when the clean stop closed the store);
-    - "database is locked" while DB_LOCKED_IS_FATAL is False.
+      still at work when the clean stop closed the store): logged, the caller gives up.
+    - any other DB error (damage): CRITICAL, then os._exit(78) at once.
     Logs the error type and the caller's fields (ids, kinds, counts), never the error text.
     """
     text = str(exc).lower()
@@ -67,12 +110,119 @@ def handle_db_error(exc: BaseException, action: str, **fields: Any) -> None:
         logger.info("DB closed by the clean stop: operation skipped", extra={
             "error_type": error_type, "action": action, **fields})
         return
-    if not DB_LOCKED_IS_FATAL and isinstance(exc, _OPERATIONAL_ERRORS) and "locked" in text:
-        logger.warning("DB locked: operation skipped", extra={"error_type": error_type, "action": action, **fields})
+    if _is_locked(exc):
+        locked_for = _lock_failed(exc, action, fields)
+        logger.warning("DB locked: step skipped, retried later", extra={
+            "error_type": error_type, "action": action, "locked_for_s": int(locked_for), **fields})
         return
     logger.critical("DB error - SHUTTING DOWN", extra={"error_type": error_type, "action": action, **fields})
     time.sleep(1)  # let the log line out
     os._exit(78)
+
+
+@contextmanager
+def db_wait_on_lock():
+    """The wait tier, for this thread while the block runs: a statement that meets a lock is
+    tried again (a warning each time) until it gets through, instead of raising to be skipped.
+
+    For writes whose skip would lose data (the user's message, Joi's reply, a record whose claim
+    is taken). The 10-minute rule still holds (exit 78). Only a statement that opened no
+    transaction before it is tried again; other DB errors are raised at once.
+    """
+    _wait_tier.depth = getattr(_wait_tier, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _wait_tier.depth -= 1
+
+
+@contextmanager
+def write_txn(conn):
+    """One write transaction: BEGIN IMMEDIATE (waits the busy timeout for the write lock up
+    front, as a read-then-write must: in WAL a deferred one that read first gets BUSY at once),
+    COMMIT when the block ends, ROLLBACK on any error, so no lock outlives a failure.
+
+    Nested in an open transaction it joins that one (the outer block commits).
+    """
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
+
+
+def delete_in_batches(conn, table: str, where: str, params: tuple = ()) -> int:
+    """DELETE FROM table WHERE <where>, _PURGE_BATCH_ROWS rows per transaction. Returns the count."""
+    total = 0
+    while True:
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {where} LIMIT ?)",
+            (*params, _PURGE_BATCH_ROWS),
+        )
+        conn.commit()
+        total += cur.rowcount
+        if cur.rowcount < _PURGE_BATCH_ROWS:
+            return total
+
+
+class _Connection(sqlite3.Connection):
+    """A store connection: never keeps a transaction after a lock error, and waits locks out in
+    the wait tier.
+
+    Python's sqlite3 leaves the implicit transaction open when a write fails with "database is
+    locked". The thread's next read would then take a snapshot inside it, and every later write
+    on the connection fails at once (WAL cannot upgrade a stale snapshot), with no busy wait.
+    So a lock error rolls back first, then counts towards the 10-minute rule.
+    """
+
+    def _on_locked(self, exc: BaseException, fresh: bool) -> bool:
+        """Roll back; True when the statement is to be tried again (wait tier, nothing written yet)."""
+        try:
+            self.rollback()
+        except DB_ERRORS:
+            pass
+        locked_for = _lock_failed(exc, "db_locked", {})
+        if not (fresh and getattr(_wait_tier, "depth", 0)):
+            return False
+        logger.warning("DB locked: waiting", extra={
+            "error_type": type(exc).__name__, "locked_for_s": int(locked_for), "action": "db_locked_wait"})
+        time.sleep(_LOCK_RETRY_PAUSE_SECONDS)
+        return True
+
+    def execute(self, sql, parameters=(), /):
+        while True:
+            fresh = not self.in_transaction
+            try:
+                return super().execute(sql, parameters)
+            except _OPERATIONAL_ERRORS as exc:
+                if not _is_locked(exc) or not self._on_locked(exc, fresh):
+                    raise
+
+    def executemany(self, sql, seq_of_parameters, /):
+        rows = list(seq_of_parameters)  # a retry needs them again
+        while True:
+            fresh = not self.in_transaction
+            try:
+                return super().executemany(sql, rows)
+            except _OPERATIONAL_ERRORS as exc:
+                if not _is_locked(exc) or not self._on_locked(exc, fresh):
+                    raise
+
+    def commit(self):
+        held = self.in_transaction
+        try:
+            super().commit()
+        except _OPERATIONAL_ERRORS as exc:
+            if _is_locked(exc):
+                self._on_locked(exc, False)
+            raise
+        if held:
+            _lock_cleared()
 
 
 # Common stopwords filtered out from FTS queries
@@ -846,7 +996,8 @@ class MemoryStore:
     def _connect(self) -> sqlite3.Connection:
         """Get or create a connection for the current thread."""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            conn = sqlite3.connect(self._db_path, timeout=DB_BUSY_TIMEOUT_SECONDS,
+                                   check_same_thread=False, factory=_Connection)
             conn.row_factory = sqlite3.Row
 
             # SQLCipher encryption - must be set before any other operations
@@ -1793,18 +1944,18 @@ class MemoryStore:
             surface="notes",
             key_for_log=f"{conversation_id}/{title[:40]}",
         )
-        cursor = conn.execute(
-            """
-            INSERT INTO notes (conversation_id, title, content, embedding,
-                               remind_at, created_at, updated_at, archived)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-            """,
-            (conversation_id, title, content, vec_bytes, remind_at, now_ms, now_ms),
-        )
-        note_id = cursor.lastrowid
-        assert note_id is not None, "INSERT into notes did not return a rowid"
-        self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
-        conn.commit()
+        with write_txn(conn):
+            cursor = conn.execute(
+                """
+                INSERT INTO notes (conversation_id, title, content, embedding,
+                                   remind_at, created_at, updated_at, archived)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (conversation_id, title, content, vec_bytes, remind_at, now_ms, now_ms),
+            )
+            note_id = cursor.lastrowid
+            assert note_id is not None, "INSERT into notes did not return a rowid"
+            self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
         return note_id
 
     def get_note_by_title(self, conversation_id: str, title: str) -> Optional[dict]:
@@ -1843,12 +1994,12 @@ class MemoryStore:
             surface="notes",
             key_for_log=f"id={note_id}",
         )
-        conn.execute(
-            "UPDATE notes SET content = ?, embedding = ?, updated_at = ? WHERE id = ?",
-            (new_content, vec_bytes, now_ms, note_id),
-        )
-        self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
-        conn.commit()
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE notes SET content = ?, embedding = ?, updated_at = ? WHERE id = ?",
+                (new_content, vec_bytes, now_ms, note_id),
+            )
+            self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
         logger.info("Note appended", extra={"note_id": note_id, "action": "note_append"})
 
     def replace_note_content(self, note_id: int, new_content: str) -> None:
@@ -1866,12 +2017,12 @@ class MemoryStore:
             surface="notes",
             key_for_log=f"id={note_id}",
         )
-        conn.execute(
-            "UPDATE notes SET content = ?, embedding = ?, updated_at = ? WHERE id = ?",
-            (new_content, vec_bytes, now_ms, note_id),
-        )
-        self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
-        conn.commit()
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE notes SET content = ?, embedding = ?, updated_at = ? WHERE id = ?",
+                (new_content, vec_bytes, now_ms, note_id),
+            )
+            self._mirror_vec(conn, "vec_notes", note_id, vec_bytes)
         logger.info("Note replaced", extra={"note_id": note_id, "action": "note_replace"})
 
     def archive_note(self, note_id: int) -> None:
@@ -2650,8 +2801,7 @@ class MemoryStore:
         marks = ",".join("?" for _ in prior)
         now_ms = int(time.time() * 1000)
         meta = new_row.get("meta")
-        conn = self._connect()
-        try:
+        with write_txn(self._connect()) as conn:
             cur = conn.execute(
                 f"UPDATE outbox SET state = 'resent', updated_at = ? WHERE message_id = ? AND state IN ({marks})",
                 (now_ms, old_id, *prior),
@@ -2671,10 +2821,6 @@ class MemoryStore:
                         new_row.get("state", "unsent"), None, None, now_ms, now_ms,
                     ),
                 )
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
         return self.get_outbox(old_id)
 
     def get_outbox_in_states(self, states: List[str]) -> List[Dict[str, Any]]:
@@ -2773,13 +2919,10 @@ class MemoryStore:
 
     def purge_outbox(self, before_ms: int) -> int:
         """Delete rows in a final state (failed, dropped, resent, sent, delivered, read) older than before_ms."""
-        conn = self._connect()
-        cur = conn.execute(
-            "DELETE FROM outbox WHERE updated_at < ? AND state IN ('failed','dropped','resent','sent','delivered','read')",
-            (before_ms,),
+        return delete_in_batches(
+            self._connect(), "outbox",
+            "updated_at < ? AND state IN ('failed','dropped','resent','sent','delivered','read')", (before_ms,),
         )
-        conn.commit()
-        return cur.rowcount
 
     def set_state(self, key: str, value: str) -> None:
         """Set a system state value."""
@@ -2794,6 +2937,20 @@ class MemoryStore:
             (key, value, now_ms, value, now_ms)
         )
         conn.commit()
+
+    def set_states(self, values: Dict[str, str]) -> None:
+        """Set several system state values in one transaction (all or none)."""
+        now_ms = int(time.time() * 1000)
+        with write_txn(self._connect()) as conn:
+            for key, value in values.items():
+                conn.execute(
+                    """
+                    INSERT INTO system_state (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = ?
+                    """,
+                    (key, value, now_ms, value, now_ms)
+                )
 
     def get_last_interaction_ms(self) -> int:
         """Get timestamp of last user interaction."""
@@ -2884,49 +3041,49 @@ class MemoryStore:
             key_for_log=f"{conversation_id or 'global'}/{category}/{key}",
         )
 
+        # One transaction (BEGIN IMMEDIATE: update, read back, insert, mirror), rolled back on any error.
         # COALESCE(?, pinned_override): when the caller passes None, keep the
         # existing pin; when 0 or 1, overwrite. This is the modern equivalent
         # of the v14 "promote-only" rule and protects operator-set pins.
-        cursor = conn.execute(
-            """
-            UPDATE user_facts
-            SET value = ?, confidence = ?, source = ?,
-                pinned_override = COALESCE(?, pinned_override), embedding = ?,
-                last_verified_at = ?, expires_at = ?, detected_at = ?
-            WHERE conversation_id = ? AND category = ? AND key = ? AND active = 1
-            """,
-            (value, confidence, source, pinned_override, vec_bytes,
-             now_ms, expires_at, detected_at,
-             conversation_id, category, key)
-        )
-
-        if cursor.rowcount == 0:
+        with write_txn(conn):
             cursor = conn.execute(
                 """
-                INSERT INTO user_facts (
-                    conversation_id, category, key, value, confidence, source,
-                    pinned_override, embedding, learned_at, expires_at, detected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE user_facts
+                SET value = ?, confidence = ?, source = ?,
+                    pinned_override = COALESCE(?, pinned_override), embedding = ?,
+                    last_verified_at = ?, expires_at = ?, detected_at = ?
+                WHERE conversation_id = ? AND category = ? AND key = ? AND active = 1
                 """,
-                (conversation_id, category, key, value, confidence, source,
-                 pinned_override, vec_bytes, now_ms, expires_at, detected_at)
+                (value, confidence, source, pinned_override, vec_bytes,
+                 now_ms, expires_at, detected_at,
+                 conversation_id, category, key)
             )
-            fact_id = cursor.lastrowid
-        else:
-            row = conn.execute(
-                "SELECT id FROM user_facts WHERE conversation_id = ? AND category = ? AND key = ? AND active = 1",
-                (conversation_id, category, key),
-            ).fetchone()
-            fact_id = row["id"]
 
-        if fact_id is None:
-            raise RuntimeError(
-                "store_fact: failed to resolve fact_id (no rowid and no existing row); "
-                "vec0 mirror would corrupt — refusing to write"
-            )
-        self._mirror_vec(conn, "vec_user_facts", fact_id, vec_bytes)
+            if cursor.rowcount == 0:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO user_facts (
+                        conversation_id, category, key, value, confidence, source,
+                        pinned_override, embedding, learned_at, expires_at, detected_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (conversation_id, category, key, value, confidence, source,
+                     pinned_override, vec_bytes, now_ms, expires_at, detected_at)
+                )
+                fact_id = cursor.lastrowid
+            else:
+                row = conn.execute(
+                    "SELECT id FROM user_facts WHERE conversation_id = ? AND category = ? AND key = ? AND active = 1",
+                    (conversation_id, category, key),
+                ).fetchone()
+                fact_id = row["id"]
 
-        conn.commit()
+            if fact_id is None:
+                raise RuntimeError(
+                    "store_fact: failed to resolve fact_id (no rowid and no existing row); "
+                    "vec0 mirror would corrupt — refusing to write"
+                )
+            self._mirror_vec(conn, "vec_user_facts", fact_id, vec_bytes)
         logger.debug("Stored fact", extra={
             "conversation_id": conversation_id or "global",
             "category": category,
@@ -3438,19 +3595,11 @@ class MemoryStore:
 
     def purge_expired_facts(self, conversation_id: str) -> int:
         """Hard-delete facts whose TTL has expired for a conversation."""
-        conn = self._connect()
         now_ms = int(time.time() * 1000)
-        cursor = conn.execute(
-            """
-            DELETE FROM user_facts
-            WHERE conversation_id = ?
-              AND expires_at IS NOT NULL
-              AND expires_at < ?
-            """,
-            (conversation_id, now_ms),
+        count = delete_in_batches(
+            self._connect(), "user_facts",
+            "conversation_id = ? AND expires_at IS NOT NULL AND expires_at < ?", (conversation_id, now_ms),
         )
-        conn.commit()
-        count = cursor.rowcount
         if count > 0:
             logger.info("Purged expired facts", extra={
                 "conversation_id": conversation_id,
@@ -3479,20 +3628,20 @@ class MemoryStore:
             surface="context_summaries",
             key_for_log=f"{conversation_id or 'global'}/{summary_type}/{period_start}",
         )
-        cursor = conn.execute(
-            """
-            INSERT INTO context_summaries (
-                conversation_id, summary_type, period_start, period_end, summary_text,
-                key_points_json, message_count, created_at, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (conversation_id, summary_type, period_start, period_end, summary_text,
-             key_points_json, message_count, now_ms, vec_bytes)
-        )
-        summary_id = cursor.lastrowid
-        assert summary_id is not None, "INSERT into context_summaries did not return a rowid"
-        self._mirror_vec(conn, "vec_summaries", summary_id, vec_bytes)
-        conn.commit()
+        with write_txn(conn):
+            cursor = conn.execute(
+                """
+                INSERT INTO context_summaries (
+                    conversation_id, summary_type, period_start, period_end, summary_text,
+                    key_points_json, message_count, created_at, embedding
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (conversation_id, summary_type, period_start, period_end, summary_text,
+                 key_points_json, message_count, now_ms, vec_bytes)
+            )
+            summary_id = cursor.lastrowid
+            assert summary_id is not None, "INSERT into context_summaries did not return a rowid"
+            self._mirror_vec(conn, "vec_summaries", summary_id, vec_bytes)
 
         logger.info("Stored summary", extra={
             "summary_type": summary_type,
@@ -3908,38 +4057,34 @@ class MemoryStore:
 
         A wind_state row with last_tension_mined_message_ts IS NULL means Wind is
         configured but has never run — messages are NOT eligible for deletion yet.
+
+        In batches of _PURGE_BATCH_ROWS, one transaction each (read the batch, clear the replies
+        that point at it, delete it), so other writers get in between.
         """
         conn = self._connect()
-        conn.execute(
-            """
-            UPDATE messages SET reply_to_id = NULL
-            WHERE reply_to_id IN (
-                SELECT m.message_id FROM messages m
-                LEFT JOIN wind_state ws ON ws.conversation_id = m.conversation_id
-                WHERE m.archived = 1
-                  AND m.timestamp < ?
-                  AND (ws.conversation_id IS NULL
-                       OR m.timestamp < ws.last_tension_mined_message_ts)
-            )
-            """,
-            (before_ms,)
-        )
-        cursor = conn.execute(
-            """
-            DELETE FROM messages
-            WHERE rowid IN (
-                SELECT m.rowid FROM messages m
-                LEFT JOIN wind_state ws ON ws.conversation_id = m.conversation_id
-                WHERE m.archived = 1
-                  AND m.timestamp < ?
-                  AND (ws.conversation_id IS NULL
-                       OR m.timestamp < ws.last_tension_mined_message_ts)
-            )
-            """,
-            (before_ms,)
-        )
-        conn.commit()
-        deleted = cursor.rowcount
+        deleted = 0
+        while True:
+            with write_txn(conn):
+                rows = conn.execute(
+                    """
+                    SELECT m.rowid, m.message_id FROM messages m
+                    LEFT JOIN wind_state ws ON ws.conversation_id = m.conversation_id
+                    WHERE m.archived = 1
+                      AND m.timestamp < ?
+                      AND (ws.conversation_id IS NULL
+                           OR m.timestamp < ws.last_tension_mined_message_ts)
+                    LIMIT ?
+                    """,
+                    (before_ms, _PURGE_BATCH_ROWS)
+                ).fetchall()
+                if rows:
+                    marks = ",".join("?" for _ in rows)
+                    conn.execute(f"UPDATE messages SET reply_to_id = NULL WHERE reply_to_id IN ({marks})",
+                                 [r[1] for r in rows])
+                    conn.execute(f"DELETE FROM messages WHERE rowid IN ({marks})", [r[0] for r in rows])
+            deleted += len(rows)
+            if len(rows) < _PURGE_BATCH_ROWS:
+                break
         if deleted > 0:
             logger.info("Purged processed messages", extra={"count": deleted, "before_ms": before_ms})
         return deleted
@@ -4026,26 +4171,28 @@ class MemoryStore:
         return deleted
 
     def archive_messages_by_ids(self, message_ids: List[str], conversation_id: Optional[str] = None) -> int:
-        """Archive specific messages by their message_id (soft delete)."""
+        """Archive specific messages by their message_id (soft delete), _PURGE_BATCH_ROWS per transaction."""
         if not message_ids:
             return 0
 
         conn = self._connect()
-        placeholders = ",".join("?" * len(message_ids))
+        archived = 0
+        for start in range(0, len(message_ids), _PURGE_BATCH_ROWS):
+            batch = message_ids[start:start + _PURGE_BATCH_ROWS]
+            placeholders = ",".join("?" * len(batch))
+            if conversation_id:
+                cursor = conn.execute(
+                    f"UPDATE messages SET archived = 1 WHERE message_id IN ({placeholders}) AND conversation_id = ?",
+                    (*batch, conversation_id)
+                )
+            else:
+                cursor = conn.execute(
+                    f"UPDATE messages SET archived = 1 WHERE message_id IN ({placeholders})",
+                    batch
+                )
+            conn.commit()
+            archived += cursor.rowcount
 
-        if conversation_id:
-            cursor = conn.execute(
-                f"UPDATE messages SET archived = 1 WHERE message_id IN ({placeholders}) AND conversation_id = ?",
-                (*message_ids, conversation_id)
-            )
-        else:
-            cursor = conn.execute(
-                f"UPDATE messages SET archived = 1 WHERE message_id IN ({placeholders})",
-                message_ids
-            )
-        conn.commit()
-
-        archived = cursor.rowcount
         if archived > 0:
             logger.info("Archived messages by ID", extra={"count": archived})
         return archived
@@ -4203,18 +4350,18 @@ class MemoryStore:
             surface="knowledge_chunks",
             key_for_log=f"{source}#{chunk_index}",
         )
-        cursor = conn.execute(
-            """
-            INSERT INTO knowledge_chunks (
-                scope, source, title, content, chunk_index, metadata_json, embedding, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (scope, source, title, content, chunk_index, metadata_json, vec_bytes, now_ms)
-        )
-        chunk_id = cursor.lastrowid
-        assert chunk_id is not None, "INSERT into knowledge_chunks did not return a rowid"
-        self._mirror_vec(conn, "vec_knowledge", chunk_id, vec_bytes)
-        conn.commit()
+        with write_txn(conn):
+            cursor = conn.execute(
+                """
+                INSERT INTO knowledge_chunks (
+                    scope, source, title, content, chunk_index, metadata_json, embedding, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (scope, source, title, content, chunk_index, metadata_json, vec_bytes, now_ms)
+            )
+            chunk_id = cursor.lastrowid
+            assert chunk_id is not None, "INSERT into knowledge_chunks did not return a rowid"
+            self._mirror_vec(conn, "vec_knowledge", chunk_id, vec_bytes)
 
         logger.debug("Stored knowledge chunk", extra={
             "source": source,
@@ -4555,12 +4702,7 @@ class MemoryStore:
 
     def purge_old_quiet_samples(self, keep_days: int = 60) -> None:
         """Delete quiet samples older than keep_days."""
-        conn = self._connect()
-        conn.execute(
-            "DELETE FROM wind_quiet_samples WHERE day_date < date('now', ?)",
-            (f"-{keep_days} days",),
-        )
-        conn.commit()
+        delete_in_batches(self._connect(), "wind_quiet_samples", "day_date < date('now', ?)", (f"-{keep_days} days",))
 
     # --- Conversation settings (timezone, time awareness) ---
 

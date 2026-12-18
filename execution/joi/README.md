@@ -349,7 +349,7 @@ timestamp tolerance (5 minutes by default), Joi rejects mesh's `clock_skew` push
 At each start Joi classifies the gap since `joi_last_alive_at`: updated (code commit changed),
 tamper stop, machine rebooted (boot time after the last-alive time), clean restart (her shutdown
 wrote `joi_clean_stop_at`), or crash/power cut (none of those). The clean-stop mark is the first
-thing her shutdown writes, and uvicorn gives a request still in flight (an LLM reply) at most 60 s,
+thing her shutdown writes, and uvicorn gives a request still in flight (an LLM reply) at most 45 s,
 so a routine restart under load ends inside systemd's stop timeout (90 s) and still counts as
 clean. A gap longer than 76 s between two
 keep-alive writes without a restart (a frozen or suspended VM) counts as a crash. The result is
@@ -402,11 +402,19 @@ and the change counts after the restart. Edit it with Joi stopped, or expect tha
 Joi's own exit 78 (tamper stop, or a database error where a half-written record must not go
 unnoticed) is unchanged: the unit does not restart her, a person starts her. Every database error
 of either driver (stdlib sqlite3 or sqlcipher3) takes this path: the outbox writes, the resend
-pass, the sent actions, the back-online messages and Wind's impulse check use one policy
-(`handle_db_error` in `memory/store.py`). "database is locked" counts as fatal too, for now
-(`DB_LOCKED_IS_FATAL`). The one exception: once a clean stop has begun, a thread that meets the
-closed store logs it and gives up, without an exit 78. Mesh uses 78 too, for
-different reasons (Signal unlinked, wrong clock); see the mesh README.
+pass, the sent actions, the back-online messages, the keep-alive's own state and Wind's impulse
+check use one policy (`handle_db_error` in `memory/store.py`). The one exception: once a clean
+stop has begun, a thread that meets the closed store logs it and gives up, without an exit 78.
+Mesh uses 78 too, for different reasons (Signal unlinked, wrong clock); see the mesh README.
+
+A lock means "wait", not "damage". Every connection waits up to 15 s for another writer's lock;
+no write transaction is held across an LLM call, an HTTP post or a sleep, and purges delete in
+batches of 500 rows. A step that still meets "database is locked" is skipped with a warning and
+retried by the next tick or message (the outbox, alerts, Wind, the keep-alive). Where a skip
+would lose data (the user's message and Joi's reply, an outbox row about to be posted, a sent
+record whose claim is taken, a reminder already sent, consolidation, the resend pass and the
+"I'm back" messages) Joi waits the lock out instead. Locks failing without a break for 10
+minutes stop Joi (exit 78), as does every other database error, at once.
 
 ### Deploying this
 

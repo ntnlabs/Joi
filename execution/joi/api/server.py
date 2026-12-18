@@ -69,7 +69,8 @@ from ingestion import run_auto_ingestion, INGESTION_DIR
 from llm import OllamaClient
 from memory import MemoryConsolidator, MemoryStore
 from memory.pinning import MAX_CORE_FACTS  # import here so a bad JOI_MAX_PINNED_FACTS fails at startup
-from memory.store import _when_label, ago_label, db_shutdown_begun, duration_label, handle_db_error
+from memory.store import (_when_label, ago_label, db_shutdown_begun, db_wait_on_lock, duration_label,
+                          handle_db_error)
 
 # Import Wind module (path already set above)
 from wind import WindOrchestrator, WindConfig
@@ -1407,10 +1408,10 @@ _keepalive_thread: Optional[threading.Thread] = None
 MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s staleness check
 # A clean stop waits this long for a keep-alive iteration under way (a 5 s ping, a 10 s config push)
 # before the store closes. Clean-stop budget, under the joi-api unit's TimeoutStopSec (systemd's
-# default 90 s): uvicorn's GRACEFUL_SHUTDOWN_SECONDS (60) + this (10) + the scheduler's and the
-# message queue's joins (5 s each) = 80 s.
+# default 90 s): uvicorn's GRACEFUL_SHUTDOWN_SECONDS (45) + this (10) + the scheduler's and the
+# message queue's joins (5 s each) = 65 s.
 KEEPALIVE_JOIN_SECONDS = 10
-GRACEFUL_SHUTDOWN_SECONDS = 60  # uvicorn: in-flight requests (an LLM reply) get this long on a stop
+GRACEFUL_SHUTDOWN_SECONDS = 45  # uvicorn: in-flight requests (an LLM reply) get this long on a stop
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
 # A longer gap between two last-alive writes means the VM was frozen or suspended (no restart):
 # the gap counts as Joi's downtime, like one a start classifies
@@ -1471,18 +1472,21 @@ def _set_mesh_offline(reason: str) -> None:
     announced = reason != "unreachable"
     with _mesh_state_lock:
         since, previous, token = _mesh_offline_state()
+        changes: Dict[str, str] = {}
         if announced:
             new_reason = next((r for r in _MESH_STICKY_REASONS if r in (reason, previous)), reason)
             token = max(_now_ms(), (token or 0) + 1)  # strictly newer than the last one
-            memory.set_state("mesh_offline_stop_at", str(token))
+            changes["mesh_offline_stop_at"] = str(token)
         else:
             new_reason = previous if previous in _MESH_ANNOUNCED_REASONS else reason
         changed = since is None or new_reason != previous
         if new_reason != previous:
-            memory.set_state("mesh_offline_reason", new_reason)  # before since: since alone decides offline
+            changes["mesh_offline_reason"] = new_reason
         if since is None:
             since = _now_ms()
-            memory.set_state("mesh_offline_since", str(since))
+            changes["mesh_offline_since"] = str(since)
+        if changes:
+            memory.set_states(changes)  # one transaction: a lock skips all of it, never half
     if changed:
         logger.warning("Mesh offline: outbound messages wait", extra={
             "reason": new_reason, "previous_reason": previous, "offline_since": since, "action": "mesh_offline",
@@ -1516,9 +1520,8 @@ def _set_mesh_online(source: str, now_ms: Optional[int] = None,
             return None
         if source == "keepalive" and reason != "unreachable" and in_sync_stop != token:
             return None  # mesh stopped on purpose (maybe still in its graceful stop): wait for "up"
-        memory.set_state("mesh_offline_since", "")
-        memory.set_state("mesh_offline_reason", "")
-        memory.set_state("mesh_offline_stop_at", "")
+        # one transaction: a lock skips all of it, never leaves a stale reason behind
+        memory.set_states({"mesh_offline_since": "", "mesh_offline_reason": "", "mesh_offline_stop_at": ""})
     duration = max(0, now_ms - since)
     without_up = source == "keepalive" and reason != "unreachable"
     logger.log(logging.WARNING if without_up else logging.INFO,
@@ -1912,7 +1915,9 @@ def _send_owner_back_online(source: str, signal: Optional[Tuple[Optional[int], O
 
 
 def _start_owner_back_online(source: str) -> None:
-    """The owner's message in the background: the keep-alive never waits for an LLM."""
+    """The owner's message in the background: the keep-alive never waits for an LLM (nor for a lock:
+    this thread waits it out, as the taken pending record must not be lost)."""
+    @db_wait_on_lock()
     def run() -> None:
         try:
             _send_owner_back_online(source)
@@ -2079,7 +2084,9 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
     "up" (on_mesh_online). The keep-alive sends it (in the background) only when no "up" will:
     on the first in-sync ping if the downtime was shorter than MESH_PAUSE_AFTER_MS (mesh did not
     pause), else after MESH_BACK_WITHOUT_UP_CHECKS in-sync pings in a row (the "up" was lost).
-    Independent of the scheduler (an LLM generation can block that for minutes).
+    Independent of the scheduler (an LLM generation can block that for minutes). Its own state
+    writes never wait out a lock: one that meets a lock is skipped (handle_db_error) and the
+    next ping, 38 s later, writes again.
     """
     failures = in_sync_checks = 0
     in_sync_stop: Optional[int] = None  # the stop token the in-sync count belongs to
@@ -2092,6 +2099,8 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
             # Read before the ping: only pings sent after Joi knew of the latest stop count
             _, why, token = _mesh_offline_state()
             stop_token = token if why in _MESH_ANNOUNCED_REASONS else None
+        except _DB_ERRORS as exc:
+            handle_db_error(exc, "joi_alive_db_fail")  # locked: skipped, the next ping writes again
         except Exception as exc:
             logger.error("Keep-alive: Joi's own state not written or read", extra={
                 "error_type": type(exc).__name__, "action": "joi_alive_write_failed",
@@ -2122,6 +2131,8 @@ def _mesh_keepalive_loop(stop: threading.Event) -> None:
                 if duration is not None:
                     _start_resend_pass(None, online_info={"offline_since": online_at - duration, "online_at": online_at,
                                                           "missed": {}, "joi_quiet_since": None, "epoch": None})
+        except _DB_ERRORS as exc:
+            handle_db_error(exc, "mesh_state_db_fail")  # locked: skipped, the next ping decides again
         except Exception as exc:
             logger.error("Keep-alive: mesh online state not updated", extra={
                 "error_type": type(exc).__name__, "action": "mesh_state_failed",
@@ -2577,9 +2588,13 @@ def ingest_document(req: DocumentIngestRequest):
 
 
 @app.post("/api/v1/message/inbound", response_model=InboundResponse)
+@db_wait_on_lock()
 def receive_message(msg: InboundMessage):
     """
     Receive a message from mesh proxy, process with LLM, send response back.
+
+    The user's message is never dropped for a lock: this handler and its queued handlers wait
+    locks out (db_wait_on_lock), up to the 10-minute rule (exit 78).
 
     Messages requiring LLM are queued and processed sequentially.
     Owner messages get priority in the queue.
@@ -2628,6 +2643,7 @@ def receive_message(msg: InboundMessage):
         # Generate brief reaction response (skip for store_only)
         # Queue the LLM call to ensure all LLM access is serialized
         if not msg.store_only:
+            @db_wait_on_lock()  # runs in the queue worker thread
             def process_reaction(queue_msg) -> InboundResponse:
                 response_text = _generate_reaction_response(emoji, msg.conversation.id)
                 if response_text:
@@ -2864,6 +2880,7 @@ def receive_message(msg: InboundMessage):
     # --- Queue the LLM processing ---
     # This ensures messages are processed sequentially with owner priority
 
+    @db_wait_on_lock()  # runs in the queue worker thread
     def process_with_llm(queue_msg) -> InboundResponse:
         """Process message with LLM - runs in queue worker thread.
 
@@ -5575,9 +5592,12 @@ def _send_to_mesh(
     A row already in the outbox (a re-post, or a resend written by _resend_outbox_row)
     skips the outbound rate limit: the message was counted when it was first sent.
 
-    A DB error in the outbox reads and writes stops Joi (handle_db_error, exit 78), never raises
-    to the caller (whose broad except would send again under a new id). When the policy lets Joi
-    go on (a closed store during the clean stop): False before the post, True after it.
+    A DB error in the outbox reads and writes goes to handle_db_error (damage: exit 78), never
+    raises to the caller (whose broad except would send again under a new id). The outbox row
+    itself waits out a lock (db_wait_on_lock: it is the message's only record before the post); a
+    lock on the state write after the post is skipped (the row stays unsent and the outbox re-posts
+    it with the same id). When the policy lets Joi go on (a closed store during the clean stop):
+    False before the post, True after it.
     """
     if not message_id:
         message_id = str(uuid.uuid4())
@@ -5615,18 +5635,19 @@ def _send_to_mesh(
         row_meta = dict(meta) if meta else {}
         row_meta.setdefault("base_text", text)
         try:
-            memory.add_outbox({
-                "message_id": message_id,
-                "kind": kind,
-                "conversation_id": conversation.id,
-                "conv_type": conversation.type,
-                "recipient_id": recipient_id,
-                "recipient_transport_id": recipient_transport_id,
-                "reply_to": reply_to,
-                "text": text,
-                "meta": row_meta,
-                "state": "unsent",
-            })
+            with db_wait_on_lock():
+                memory.add_outbox({
+                    "message_id": message_id,
+                    "kind": kind,
+                    "conversation_id": conversation.id,
+                    "conv_type": conversation.type,
+                    "recipient_id": recipient_id,
+                    "recipient_transport_id": recipient_transport_id,
+                    "reply_to": reply_to,
+                    "text": text,
+                    "meta": row_meta,
+                    "state": "unsent",
+                })
         except _DB_ERRORS as exc:
             handle_db_error(exc, "outbox_db_fail", message_id=message_id, kind=kind)
             return False
@@ -5726,6 +5747,7 @@ def _start_resend_pass(epoch: Optional[str], online_info: Optional[dict] = None)
     if epoch is not None:
         _mesh_up_epoch = epoch
 
+    @db_wait_on_lock()  # its own thread: a lock is waited out (skipped rows would wait for the next up)
     def run() -> None:
         resend_ok = _run_resend_pass(dropped_only=epoch is None)
         if online_info is not None:

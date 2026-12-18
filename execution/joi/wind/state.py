@@ -267,10 +267,7 @@ class WindStateManager:
         if not updates:
             return
 
-        # Ensure state row exists (without full SELECT)
-        self._ensure_state_exists(conversation_id)
-
-        # Build SET clause
+        # Build SET clause (validated before the row is ensured: a bad column leaves no write open)
         now = datetime.now(timezone.utc)
         updates["updated_at"] = now
 
@@ -288,6 +285,8 @@ class WindStateManager:
 
         params.append(conversation_id)
 
+        # Ensure state row exists (without full SELECT)
+        self._ensure_state_exists(conversation_id)
         conn = self._connect()
         conn.execute(
             f"""
@@ -556,8 +555,6 @@ class WindStateManager:
             ema_alpha: EMA weight for new value (default 0.2 = slow adaptation)
         """
         now = datetime.now(timezone.utc)
-        self._ensure_state_exists(conversation_id)
-        conn = self._connect()
 
         # Determine counter to increment and quality for EMA
         if outcome == "engaged":
@@ -575,6 +572,9 @@ class WindStateManager:
         else:
             logger.warning("Unknown engagement outcome", extra={"outcome": outcome})
             return
+        # Ensured only now: an unknown outcome returns before anything is written (no write left open)
+        self._ensure_state_exists(conversation_id)
+        conn = self._connect()
 
         # Build dynamic SQL for the update
         # EMA formula: new_score = (1 - alpha) * old_score + alpha * new_value

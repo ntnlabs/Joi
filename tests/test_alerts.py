@@ -275,6 +275,7 @@ ns5 = {
     "settings": SimpleNamespace(mesh_url="http://mesh"), "_get_current_hmac_secret": lambda: None,
     "create_request_headers": lambda b, s: {}, "_get_mesh_client": lambda: client, "memory": mem,
     "wind_orchestrator": SimpleNamespace(record_outbound=lambda cid: None),
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
 }
 exec(compile(ast.Module(body=fns, type_ignores=[]), f"{JOI}/api/server.py", "exec"), ns5)
 s._send_to_mesh = ns5["_send_to_mesh"]
@@ -433,6 +434,7 @@ ns5.update({
     "datetime": datetime, "duration_label": store_mod.duration_label, "threading": threading,
     "delay_label": getattr(sched_mod, "delay_label", None),
     "handle_db_error": getattr(store_mod, "handle_db_error", None),
+    "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
     "_DB_ERRORS": getattr(store_mod, "DB_ERRORS", (sqlite3.DatabaseError,)),
 })
 exec(compile(ast.Module(body=_resend_vars + _resend_fns, type_ignores=[]), f"{JOI}/api/server.py", "exec"), ns5)
