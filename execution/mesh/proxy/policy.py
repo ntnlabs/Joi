@@ -1,13 +1,46 @@
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
+import re
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Set
 
 from rate_limiter import InboundRateLimiter
 
 logger = logging.getLogger("mesh.policy")
+
+# --- Joi's rule for "addressed by name in a group" ---
+# A copy of Joi's own rule, which decides whether she answers a group message: _build_address_regex,
+# _is_addressing_joi and JOI_NAME_DEFAULT in execution/joi/api/server.py, applied to the text after
+# her sanitize_input (control characters removed, NFKC; not its length cut: evaluate_inbound refuses
+# longer texts). Keep the two in sync: tests/test_missed_notices.py compares them.
+JOI_NAME_DEFAULT = ["Joi"]  # Joi's names when the message carries no group_names
+_CTRL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')  # as Joi's sanitize_input
+
+
+@lru_cache(maxsize=128)
+def _address_regex(names_key: tuple) -> re.Pattern:
+    """Joi's _build_address_regex: an explicit "@Name" at the start or after whitespace."""
+    patterns = []
+    for name in names_key:
+        escaped = re.escape(name)
+        patterns.extend([
+            rf"^@{escaped}(?:\s|$|[,:.!?])",   # "@Name" at start
+            rf"\s@{escaped}(?:\s|$|[,:.!?])",  # "@Name" in middle/end
+        ])
+    return re.compile("|".join(patterns), re.IGNORECASE)
+
+
+def addresses_joi_by_name(text: str, names: Optional[List[str]]) -> bool:
+    """Joi's _is_addressing_joi on the text as her sanitize_input leaves it. names: the
+    group_names mesh sends her (None or empty: Joi's default)."""
+    if not text:
+        return False
+    text = unicodedata.normalize("NFKC", _CTRL_CHAR_RE.sub("", text.strip()))
+    return bool(_address_regex(tuple(sorted(names or JOI_NAME_DEFAULT))).search(text))
 
 
 @dataclass(frozen=True)
@@ -143,6 +176,36 @@ class MeshPolicy:
             if conversation.get("type") == "group":
                 return convo_id in self.group_participants
             return conversation.get("type") == "direct" and sender in self.allowed_senders
+
+    def missed_conversation(self, payload: Dict[str, Any]) -> Optional[str]:
+        """The conversation a lost inbound message counts for in Joi's "I was offline" report
+        (Joi's conversation id: a DM's sender, a group's id), or None when Joi would not have
+        answered it. DMs: an allowed sender. Groups: a participant (a store_only sender never gets
+        answers) who mentioned Joi (bot_mentioned) or addressed her by name, as Joi decides it
+        (addresses_joi_by_name with the names the receive loop sends her: bot_name, then the
+        group's own). Identity and text only: no time window or rate limit, no budget used."""
+        with self._lock:
+            sender = self._sender_transport_id(payload)
+            conversation = payload.get("conversation", {})
+            if not sender or not isinstance(conversation, dict):
+                return None
+            convo_id = conversation.get("id")
+            if not isinstance(convo_id, str) or not convo_id:
+                return None
+            convo_type = conversation.get("type")
+            if convo_type == "direct":
+                return convo_id if sender in self.allowed_senders else None
+            if convo_type != "group" or payload.get("store_only"):
+                return None
+            if sender not in self.group_participants.get(convo_id, set()):
+                return None
+            if payload.get("bot_mentioned") is True:
+                return convo_id
+            names = [self.bot_name] if self.bot_name else []
+            names.extend(n for n in self.group_names.get(convo_id, []) if n not in names)
+        content = payload.get("content")
+        text = content.get("text") if isinstance(content, dict) and content.get("type") == "text" else None
+        return convo_id if isinstance(text, str) and addresses_joi_by_name(text, names) else None
 
     def get_group_names(self, group_id: str) -> Optional[List[str]]:
         """Get the names Joi responds to in a specific group."""

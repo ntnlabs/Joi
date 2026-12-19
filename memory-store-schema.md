@@ -690,6 +690,7 @@ INSERT INTO system_state (key, value) VALUES
 | `joi_clean_stop_at` | epoch ms written by Joi's shutdown; a start sees a clean stop when it is not older than `joi_last_alive_at` | shutdown |
 | `pending_back_online` | JSON `{"since": ms, "until": ms, "reason": "clean" \| "reboot" \| "crash" \| "tamper", "updated": bool}`: Joi's own downtime not yet told to the owner; later gaps merge into it (earliest `since`, latest `until`, most severe reason) | startup, keep-alive |
 | `offline_notice_epoch` | the mesh `up` epoch whose `missed` list was already handled, so one `up` sends each "I was offline" once | "I was offline" handling |
+| `offline_notice_report` | the `report_id` of the last mesh lifecycle `missed` already handled, so one report sends each "I was offline" once | "I was offline" handling |
 
 The outage fields use epoch ms like every timestamp. Joi's offline state is persisted, so a restart
 during an outage keeps its start time.

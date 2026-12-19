@@ -125,6 +125,11 @@ class RecNotifier:
         rec[:] = keep
         return n
 
+    def take(self, path):  # Task 16: the staleness flush takes lifecycle pushes (a pending "missed" goes back)
+        taken = [r[1] for r in rec if r[0] == path]
+        rec[:] = [r for r in rec if r[0] != path]
+        return taken
+
 
 sw._status_notifier = RecNotifier()
 check("_up_pending starts True", sw._up_pending is True)

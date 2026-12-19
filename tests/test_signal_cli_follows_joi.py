@@ -495,8 +495,8 @@ def _backlog(T, tracked_ts):
         text(PEER, T - 20 * 60_000, "b-dm1"),
         reaction(PEER, T - 19 * 60_000),
         text(PEER2, T - 60_000, "b-dm2"),
-        text(PEER, T - 1_000, "b-grp1", group=GROUP),
-        text(OUTSIDER, T - 500, "b-grp2", group=GROUP),  # store_only: still reaches Joi, counts for the group
+        text(PEER, T - 1_000, "b-grp1", group=GROUP),  # Joi not addressed: never in missed (Task 16)
+        text(OUTSIDER, T - 500, "b-grp2", group=GROUP),  # store_only: still reaches Joi, never in missed
         receipt(PEER, T - 30_000, [tracked_ts]),
         typing(PEER, T - 100),
         sync(T - 50),
@@ -570,8 +570,9 @@ def test_long_outage_drops_all_backlog_counts_missed():
           ev.get("forwarded_at_up") == [], [tag_of(p) for p in ev.get("forwarded_at_up") or []])
     check("long outage: backlog receipt and typing dropped too",
           ev.get("typed_at_up") == [] and ev.get("status_at_up") == [], (ev.get("typed_at_up"), ev.get("status_at_up")))
-    check("long outage: missed per conversation, messages only (DM by sender id, group by group id)",
-          len(ups) == 1 and missed_of(ups[0]) == {PEER: 2, PEER2: 1, GROUP: 2},
+    check("long outage: missed per conversation, messages only (DM by sender id; the group's messages "
+          "did not address Joi: Task 16, tests/test_missed_notices.py)",
+          len(ups) == 1 and missed_of(ups[0]) == {PEER: 2, PEER2: 1},
           [missed_of(u) for u in ups])
     check("test_message_after_start_delivered_when_dropping: new messages, receipt and typing delivered",
           sorted(tag_of(p) for p in forwarded) == ["n-dm", "n-grp"] and typed == [(PEER2, PEER2)]
@@ -580,7 +581,7 @@ def test_long_outage_drops_all_backlog_counts_missed():
     summary = [r for r in capture.records[n0:] if getattr(r, "action", None) == "backlog_dropped"]
     check("long outage: one summary line with counts only",
           len(summary) == 1 and getattr(summary[0], "messages", None) == 5 and getattr(summary[0], "receipts", None) == 1
-          and getattr(summary[0], "typing", None) == 1 and getattr(summary[0], "conversations", None) == 3,
+          and getattr(summary[0], "typing", None) == 1 and getattr(summary[0], "conversations", None) == 2,
           [(getattr(r, "messages", None), getattr(r, "receipts", None), getattr(r, "typing", None),
             getattr(r, "other", None), getattr(r, "conversations", None)) for r in summary])
 

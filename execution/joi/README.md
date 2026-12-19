@@ -370,8 +370,18 @@ kept in `pending_back_online` until the owner has been told.
   stopped) gets a short "I was offline". Nobody else hears anything. It ignores quiet hours and
   snooze and is stored in that conversation's history as her message only once sent; a dropped
   one is not resent. It is skipped when that conversation already went on after mesh came back
-  (someone wrote, or she answered), checked before it is generated and again before it is sent. Fallbacks when generation fails: "I'm back." and "I was offline for a while
-  and couldn't read messages. I'm back now."
+  (someone wrote, or she answered), checked before it is generated and again before it is sent.
+  Fallbacks when generation fails: "I'm back." and "I was offline for a while and couldn't read
+  messages. I'm back now."
+- The same goes for messages mesh's forwarder gave up on (Joi down or not answering for a few
+  minutes, for example during `systemctl restart joi-api` while she writes a reply): mesh reports
+  them with lifecycle `missed` on its next successful contact with her (or inside its next `up`).
+  Each report is handled once (`report_id`, stored). The notice gets one fact line, "you couldn't
+  read some messages for a few minutes", and still no reasons. The owner is covered by her message
+  for the current start (still to come, under way, or handed in the last 5 minutes); otherwise she
+  gets a curious message with that fact line.
+- Only messages she would have answered count: every message from an allowed DM sender; in a group
+  only one from a participant who mentioned her or wrote `@Name` (mesh applies her own rule).
 
 ### Tunable instructions: `_back_online.txt`
 

@@ -116,18 +116,39 @@ signal-cli one at a time (retry delays 5, 10, 20, 30, 30, ... s). A repeated `me
 (seen in the last 24 h) is acknowledged but not queued again. Full contract: `api-contracts.md`.
 
 Mesh pushes every state change to Joi (`POST /api/v1/message/status`: `stalled` after 60 s,
-`sent`, `delivered`, `read`, `failed`) and two lifecycle events (`POST /api/v1/mesh/lifecycle`:
-`up`, `shutting_down`). Pushes run in order, are retried every 10 s only while Joi counts as alive
-(contact within the last 2 watchdog cycles), and are given up after 15 min or at once when Joi
-answers a 4xx other than 401/403/408/429. A message mesh cannot send is given up 15 min after it was
-queued (`failed`, reason `expired`); one whose outcome is unknown is tried once more at most.
+`sent`, `delivered`, `read`, `failed`) and three lifecycle events (`POST /api/v1/mesh/lifecycle`:
+`up`, `shutting_down`, `missed`). Pushes run in order, are retried every 10 s only while Joi
+counts as alive (contact within the last 2 watchdog cycles), and are given up after 15 min or at
+once when Joi answers a 4xx other than 401/403/408/429. A message mesh cannot send is given up
+15 min after it was queued (`failed`, reason `expired`); one whose outcome is unknown is tried once
+more at most.
 
 Everything in the queue and notifier is in memory: mesh stays stateless. When Joi goes quiet (2
 missed watchdog cycles) mesh clears the key, empties the queue, stops signal-cli and starts a new
 epoch; Joi's next config push starts signal-cli again and mesh sends `up`. The notifier keeps its
 pending state pushes (`sent`, `delivered`, `read`, `failed`; signed at each attempt, so they go out
 once Joi's push brings the key back, ahead of the new `up`) and drops only pending lifecycle pushes
-(an old `up` would carry the old epoch). Its bounds stay: 1000 pushes, 15 min each.
+(an old `up` would carry the old epoch; a pending `missed` goes back into the counts for the new
+`up`). Its bounds stay: 1000 pushes, 15 min each.
+
+### Lost inbound messages ("I was offline")
+
+Joi tells people whose messages she never got that she was offline. Mesh counts those messages per
+conversation (counts only, never content or ids in the logs) in two places:
+
+- the waiting backlog it drops after a long outage, reported in `up.missed`;
+- messages the forwarder gave up on ("Forward failed after retry, dropping message", or a full
+  forward queue), for example in the first minutes of a Joi crash or during `systemctl restart
+  joi-api` while she is writing a reply. On the next successful contact with Joi (a forward she
+  takes, or her config push) mesh pushes them as lifecycle `missed` with a fresh `report_id`, and
+  clears them. While an `up` is still to be pushed they wait and the `up` carries them.
+
+A message counts only where Joi would have answered it: every message from an allowed DM sender;
+in a group, one from a participant that mentions Joi or addresses her by name (`@Joi`, `@<group
+name>`), the same rule Joi uses (mesh's copy is in `policy.py`; `tests/test_missed_notices.py`
+compares the two). Store-only senders never count. The forwarder's counts live in memory only (a
+mesh restart loses them) and cover at most 1000 conversations; beyond that mesh logs one error and
+stops adding.
 
 ### Graceful stop (SIGTERM)
 
