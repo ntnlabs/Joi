@@ -326,6 +326,13 @@ class StatusNotifier:
             count -= len(self._items)
         return count
 
+    def take(self, path: str) -> List[Dict[str, Any]]:
+        """Remove the pushes queued for `path` and return their payloads, oldest first (as clear(path))."""
+        with self._cond:
+            taken = [item[1] for item in self._items if item[0] == path]
+            self._items = deque(item for item in self._items if item[0] != path)
+        return taken
+
     def flush(self, timeout: float) -> int:
         """Deliver queued pushes now (shutdown): one attempt each, oldest first, until the queue
         is empty or `timeout` seconds pass; return how many remain.

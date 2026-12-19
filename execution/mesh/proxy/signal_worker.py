@@ -21,7 +21,7 @@ from logging_config import configure_logging
 configure_logging()
 from forwarder import (
     forward_to_joi, forward_document_to_joi, forward_typing, pending_inbound_count, post_to_joi,
-    set_config_state, set_routing_state,
+    set_config_state, set_forward_hooks, set_routing_state,
 )
 from hmac_auth import (
     InMemoryNonceStore,
@@ -592,6 +592,12 @@ _cli_started_at_ms = 0  # when this run became ready (mesh clock, ms)
 _missed: Dict[str, int] = {}  # dropped messages per conversation, until "up" carries them
 _missed_reported = False  # "up" has taken _missed: a later drop is only logged
 _backlog_counts: Dict[str, int] = {}  # dropped envelopes by kind: message, receipt, typing, other
+# Inbound messages the forwarder gave up on, per conversation (counts only, in memory: a mesh
+# restart loses them), until Joi's next successful contact pushes them as lifecycle "missed", or
+# the pending "up" carries them. Also guarded by _cli_lock.
+FORWARD_MISSED_MAX_CONVERSATIONS = 1000  # more are not added (logged once per report)
+_forward_missed: Dict[str, int] = {}
+_forward_missed_full = False  # the bound was hit (and logged) since the last report
 
 
 def _now_ms() -> int:
@@ -630,7 +636,8 @@ def _flush_for_stale_joi() -> None:
     so they reach Joi once her config push brings the key back, ahead of the new "up". Without
     them Joi would resend messages that already went out. Only
     lifecycle pushes are dropped: a pending "up" carries the old epoch and would make Joi resend
-    what mesh accepts in the new one. The notifier's bounds (1000 pushes, 15 min each) still hold.
+    what mesh accepts in the new one. The counts of a pending "missed" go back to the dropped
+    forwards, so the new "up" carries them. The notifier's bounds (1000 pushes, 15 min each) still hold.
     """
     global _outbound_epoch, _up_pending, _joi_quiet_since_ms, _cli_want, _cli_pauses
     with _cli_lock:
@@ -643,7 +650,11 @@ def _flush_for_stale_joi() -> None:
         with _up_pending_lock:
             _up_pending = True
         # In the same step, so the next bring-up's "up" (new epoch) can never be among them
-        dropped_pushes = _status_notifier.clear(LIFECYCLE_PATH) if _status_notifier is not None else 0
+        taken = _status_notifier.take(LIFECYCLE_PATH) if _status_notifier is not None else []
+        for payload in taken:
+            if payload.get("event") == "missed":
+                _add_forward_missed_locked(payload.get("missed") or {})
+        dropped_pushes = len(taken)
         _wake_cli_worker_locked()  # signal-cli stops gracefully in the worker
     dropped_messages = _outbound_queue.clear()
     logger.warning("Joi stale: flushed outbound queue and lifecycle pushes, pausing signal-cli", extra={
@@ -863,20 +874,29 @@ def _bring_up_signal_cli(outage_ms: Any, drop_after_ms: Any, pauses: int) -> Non
 def _report_up(pauses: int) -> None:
     """End of a bring-up: push "up", log what the backlog rule dropped (counts only).
 
-    Nothing is pushed when Joi went stale since this bring-up began (`pauses` changed): the
-    staleness flush and this check are one step each under _cli_lock, so a stale "up" with this
-    run's missed never goes out and never uses up the next bring-up's "up".
+    "up" carries the backlog's missed merged with the dropped forwards still to report (a pending
+    "missed" and "up" become one "up"). Nothing is pushed when Joi went stale since this bring-up
+    began (`pauses` changed): the staleness flush and this check are one step each under
+    _cli_lock, so a stale "up" with this run's missed never goes out and never uses up the next
+    bring-up's "up".
     """
-    global _joi_quiet_since_ms, _missed_reported
+    global _joi_quiet_since_ms, _missed_reported, _forward_missed, _forward_missed_full
     with _cli_lock:
         if _cli_pauses != pauses:
             return
         missed = dict(_missed)
+        forwards = sum(_forward_missed.values())
+        for cid, n in _forward_missed.items():
+            missed[cid] = missed.get(cid, 0) + n
         counts = dict(_backlog_counts)
         drop = _backlog_drop
         _missed_reported = True
         quiet_since, _joi_quiet_since_ms = _joi_quiet_since_ms, None
         pushed = _push_up_if_pending(quiet_since, missed)
+        if pushed:
+            _forward_missed, _forward_missed_full = {}, False
+        else:
+            forwards = 0  # not in an "up": the next successful contact reports them
     if drop:
         logger.warning("Joi was away too long: waiting inbound dropped", extra={
             "messages": counts.get("message", 0), "receipts": counts.get("receipt", 0),
@@ -885,7 +905,8 @@ def _report_up(pauses: int) -> None:
         })
     if pushed:
         logger.info("signal-cli up for Joi: up pushed", extra={
-            "missed_conversations": len(missed), "after_pause": quiet_since is not None, "action": "mesh_up"})
+            "missed_conversations": len(missed), "dropped_forwards": forwards,
+            "after_pause": quiet_since is not None, "action": "mesh_up"})
 
 
 def _stop_paused_signal_cli() -> None:
@@ -911,7 +932,8 @@ def _drop_if_backlog(raw: Dict[str, Any], policy: MeshPolicy) -> bool:
     Signal's server before signal-cli was ready (serverReceivedTimestamp), or, without that
     timestamp, every one seen in the first BACKLOG_SETTLE_SECONDS after ready: messages,
     receipts, typing and the rest. A message Joi would have got counts in `missed` under Joi's
-    conversation id (DM: the sender's transport id, group: the group id).
+    conversation id (DM: the sender's transport id, group: the group id) when she would have
+    answered it (MeshPolicy.missed_conversation: in a group only a participant who addressed her).
     """
     with _cli_lock:
         drop, started_at = _backlog_drop, _cli_started_at_ms
@@ -932,7 +954,7 @@ def _drop_if_backlog(raw: Dict[str, Any], policy: MeshPolicy) -> bool:
     else:
         payload = _normalize_signal_message(raw, bot_account=_account, bot_uuid=_account_uuid)
         if payload is not None and policy.knows_conversation(payload):
-            kind, conversation_id = "message", payload["conversation"]["id"]
+            kind, conversation_id = "message", policy.missed_conversation(payload)
         else:
             kind = "other"  # not for Joi anyway (unknown sender, sync, undecryptable, ...)
     with _cli_lock:
@@ -944,6 +966,64 @@ def _drop_if_backlog(raw: Dict[str, Any], policy: MeshPolicy) -> bool:
         logger.warning("Waiting inbound dropped after up (not in missed)", extra={
             "kind": kind, "action": "backlog_dropped_after_up"})
     return True
+
+
+def _add_forward_missed_locked(counts: Dict[str, Any]) -> None:
+    """Add per-conversation counts to the dropped forwards (caller holds _cli_lock). At most
+    FORWARD_MISSED_MAX_CONVERSATIONS conversations: a new one beyond is not added (logged once)."""
+    global _forward_missed_full
+    for cid, n in counts.items():
+        if not isinstance(cid, str) or not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            continue
+        if cid not in _forward_missed and len(_forward_missed) >= FORWARD_MISSED_MAX_CONVERSATIONS:
+            if not _forward_missed_full:
+                _forward_missed_full = True
+                logger.error("Dropped forwards: too many conversations, the rest are not counted", extra={
+                    "max_conversations": FORWARD_MISSED_MAX_CONVERSATIONS, "action": "forward_missed_full"})
+            continue
+        _forward_missed[cid] = _forward_missed.get(cid, 0) + n
+
+
+def _count_forward_dropped(payload: Dict[str, Any], policy: MeshPolicy) -> None:
+    """Forwarder hook: Joi never got this inbound message (the forwarder gave up on it). It counts
+    for her "I was offline" report as a dropped backlog message does (MeshPolicy.missed_conversation),
+    until her next successful contact reports it. Logs counts only."""
+    conversation_id = policy.missed_conversation(payload)
+    if conversation_id is None:
+        logger.info("Dropped forward not counted (Joi would not have answered it)", extra={
+            "action": "forward_missed_skipped"})
+        return
+    with _cli_lock:
+        _add_forward_missed_locked({conversation_id: 1})
+        conversations, messages = len(_forward_missed), sum(_forward_missed.values())
+    logger.info("Dropped forward counted for Joi's offline notice", extra={
+        "conversations": conversations, "messages": messages, "action": "forward_missed_counted"})
+
+
+def _report_forward_missed() -> None:
+    """A successful Joi contact (a forward she took, or her config push): push the dropped
+    forwards counted so far as lifecycle "missed", with a report_id Joi pushes each report once by.
+    Nothing while "up" is still to be pushed: it carries them. Cleared once queued (a staleness
+    flush puts a pending one back, for the next "up")."""
+    global _forward_missed, _forward_missed_full
+    if not _forward_missed:  # the common case, without the lock
+        return
+    with _cli_lock:
+        if not _forward_missed or _status_notifier is None:
+            return
+        with _up_pending_lock:
+            if _up_pending:
+                return
+            epoch = _outbound_epoch
+        missed, _forward_missed, _forward_missed_full = _forward_missed, {}, False
+        report_id = uuid.uuid4().hex
+        # under _cli_lock: one step with the flush, which takes pending lifecycle pushes back
+        _status_notifier.push(LIFECYCLE_PATH, {
+            "event": "missed", "epoch": epoch, "report_id": report_id, "missed": missed,
+        }, None)
+    logger.info("Dropped forwards reported to Joi", extra={
+        "conversations": len(missed), "messages": sum(missed.values()), "report_id": report_id[:8],
+        "action": "forward_missed_reported"})
 
 
 def _positive_ms(value: Any) -> Optional[int]:
@@ -1486,6 +1566,7 @@ def config_sync():
 
     logger.info("Config sync applied", extra={"config_hash": config_hash[:16]})
     _request_signal_cli(outage_ms, drop_after_ms)  # Joi is alive: signal-cli runs (started in the background)
+    _report_forward_missed()  # a successful Joi contact: dropped forwards go out (unless "up" carries them)
 
     response_data: Dict[str, Any] = {
         "config_hash": config_hash,
@@ -2322,6 +2403,9 @@ def main() -> None:
     _config_state.set_mesh_policy(policy)
     set_config_state(_config_state)  # Share with forwarder to avoid module import issues
     set_routing_state(_routing_state)  # Share routing state for multi-backend forwarding
+    # Lost inbound messages count for Joi's "I was offline"; a forward she took is a successful contact
+    set_forward_hooks(on_dropped=lambda payload: _count_forward_dropped(payload, policy),
+                      on_forwarded=_report_forward_missed)
 
     # Graceful stop from here on: with KillMode=mixed only this process gets systemd's SIGTERM,
     # and signal-cli must be closed by us (main thread only: signal.signal requires it)

@@ -1638,9 +1638,10 @@ def _record_downtime(since: int, until: int, reason: str, updated: bool) -> Tupl
 # --- Joi's "I'm back" (owner) and "I was offline" (others) ---
 # The owner hears from her once per start (and per freeze), in her own words, as soon as mesh is
 # ready: from on_mesh_online after mesh's "up", or from the keep-alive when mesh did not pause (no
-# "up" comes then). Everyone whose waiting messages mesh dropped (up.missed) gets a short "I was
-# offline". Code supplies only fact lines and the short/curious choice, never repo or git text;
-# the instructions are tunable in the prompts dir. History gets them only once sent.
+# "up" comes then). Everyone whose waiting messages mesh dropped (up.missed), or whose messages
+# mesh's forwarder gave up on (lifecycle "missed"), gets a short "I was offline". Code supplies
+# only fact lines and the short/curious choice, never repo or git text; the instructions are
+# tunable in the prompts dir. History gets them only once sent.
 
 BACK_ONLINE_PROMPT_FILE = "_back_online.txt"  # in the prompts dir root, next to default.txt
 BACK_ONLINE_DEFAULTS = {
@@ -1667,8 +1668,12 @@ _DOWNTIME_FACTS = {
 }
 _UPDATED_FACT = "you were updated"
 _SIGNAL_DOWN_FACT = "your Signal app was down; you couldn't send or receive"
+# Lifecycle "missed" (no outage known): the one fact line, no reasons
+_MISSED_FACT = "you couldn't read some messages for a few minutes"
+# A "missed" report this soon after the owner's message belongs to the outage that message told of
+MISSED_AFTER_OWNER_TOLD_MS = 5 * 60 * 1000
 _back_online_lock = threading.Lock()  # one owner message at a time: the up hook and the keep-alive may both try
-_offline_notice_lock = threading.Lock()  # "was this up's missed handled" is read and written in one step
+_offline_notice_lock = threading.Lock()  # "was this up's or report's missed handled" is read and written in one step
 _last_mesh_outage: Optional[Tuple[int, int]] = None  # (since, until) of the latest mesh outage seen ending
 _owner_told_at: Optional[int] = None  # when an owner message was last handed over (ms; this process)
 
@@ -1775,46 +1780,140 @@ def on_mesh_online(info: dict) -> None:
             logger.error("Owner back-online message failed", extra={
                 "error_type": type(exc).__name__, "action": "back_online_failed",
             })
-        others = [cid for cid in missed if cid != owner_id]
-        if not others:
-            return
-        instruction = _back_online_instructions()["others_offline"]
-        handed = failed = 0
-        for cid in others:  # one failing notice never stops the others
-            try:
-                if _send_back_online_message(cid, "offline_notice", instruction, [], owner_id,
-                                             skip_if_traffic_since=online_at):
-                    handed += 1
-            except _DB_ERRORS:
-                raise
-            except Exception as exc:
-                failed += 1
-                logger.error("Offline notice failed", extra={
-                    "error_type": type(exc).__name__, "action": "back_online_notice_failed",
-                })
-        logger.info("Offline notices handed to mesh", extra={
-            "conversations": len(others), "handed": handed, "failed": failed, "action": "back_online_notice",
-        })
+        _send_offline_notices([cid for cid in missed if cid != owner_id], owner_id, online_at, [])
     except _DB_ERRORS as exc:
         handle_db_error(exc, "back_online_db_fail")
 
 
+def _send_offline_notices(others: List[str], owner_id: Optional[str], online_at: int, facts: List[str]) -> None:
+    """An "I was offline" (others_offline, plus `facts`) to each of `others`, skipped where the
+    conversation went on since online_at. One failing notice never stops the others; a DB error
+    is raised. Logs counts only."""
+    if not others:
+        return
+    instruction = _back_online_instructions()["others_offline"]
+    handed = failed = 0
+    for cid in others:
+        try:
+            if _send_back_online_message(cid, "offline_notice", instruction, facts, owner_id,
+                                         skip_if_traffic_since=online_at):
+                handed += 1
+        except _DB_ERRORS:
+            raise
+        except Exception as exc:
+            failed += 1
+            logger.error("Offline notice failed", extra={
+                "error_type": type(exc).__name__, "action": "back_online_notice_failed",
+            })
+    logger.info("Offline notices handed to mesh", extra={
+        "conversations": len(others), "handed": handed, "failed": failed, "action": "back_online_notice",
+    })
+
+
+def _start_missed_notices(info: dict) -> None:
+    """on_mesh_missed in the background: mesh's push is answered at once (an LLM never holds it)."""
+    @db_wait_on_lock()  # its own thread: a lock is waited out (the report is marked handled first)
+    def run() -> None:
+        try:
+            on_mesh_missed(info)
+        except Exception as exc:
+            logger.error("Missed-report notices failed", extra={
+                "error_type": type(exc).__name__, "action": "mesh_missed_failed",
+            })
+
+    threading.Thread(target=run, name="mesh-missed", daemon=True).start()
+
+
+def on_mesh_missed(info: dict) -> None:
+    """Mesh's lifecycle "missed": inbound messages its forwarder gave up on while mesh ran (Joi
+    down or not answering for a few minutes). info: online_at (ms, when the report came), missed
+    ({conversation_id: count}) and report_id.
+
+    Like an "up"'s missed: known conversations only, once per report, after a resend pass under
+    way (held messages first), and skipped where the conversation went on since online_at. The
+    owner is covered by her message for the current start (_send_owner_missed); the others get the
+    others_offline instruction with the one fact line _MISSED_FACT (no outage known, no reasons).
+    A DB error stops Joi (handle_db_error, exit 78).
+    """
+    try:
+        running = _resend_thread
+        if running is not None and running is not threading.current_thread():
+            running.join()
+        owner_id = policy_manager.get_owner_id()
+        missed = _missed_to_notify(info, owner_id)
+        online_at = info["online_at"]
+        if owner_id and owner_id in missed:
+            try:
+                _send_owner_missed(online_at)
+            except _DB_ERRORS:
+                raise
+            except Exception as exc:
+                logger.error("Owner missed message failed", extra={
+                    "error_type": type(exc).__name__, "action": "back_online_failed",
+                })
+        _send_offline_notices([cid for cid in missed if cid != owner_id], owner_id, online_at, [_MISSED_FACT])
+    except _DB_ERRORS as exc:
+        handle_db_error(exc, "back_online_db_fail")
+
+
+def _send_owner_missed(online_at: int) -> None:
+    """The owner's messages were lost while mesh ran (lifecycle "missed").
+
+    Covered, nothing sent, by her message for the current start: when it is under way (the lock
+    is held), still to come (pending_back_online), or was handed within MISSED_AFTER_OWNER_TOLD_MS.
+    Else owner_curious with the Signal-free fact line _MISSED_FACT, skipped when her conversation
+    went on since online_at.
+    """
+    global _owner_told_at
+    if not _back_online_lock.acquire(blocking=False):
+        logger.info("Owner message under way: it covers the missed report", extra={
+            "action": "back_online_missed_covered",
+        })
+        return
+    try:
+        if memory.get_state("pending_back_online"):
+            covered = "pending"
+        elif _owner_told_at is not None and online_at - _owner_told_at <= MISSED_AFTER_OWNER_TOLD_MS:
+            covered = "told"
+        else:
+            covered = None
+        if covered:
+            logger.info("Owner message for this start covers the missed report", extra={
+                "covered_by": covered, "action": "back_online_missed_covered",
+            })
+            return
+        owner_id = policy_manager.get_owner_id()
+        if not owner_id:
+            return
+        handed = _send_back_online_message(owner_id, "back_online", _back_online_instructions()["owner_curious"],
+                                           [_MISSED_FACT], owner_id, skip_if_traffic_since=online_at)
+        if handed:
+            _owner_told_at = _now_ms()
+        logger.info("Owner missed message handed to mesh" if handed else "Owner missed message not sent", extra={
+            "handed": handed, "action": "back_online_owner_missed",
+        })
+    finally:
+        _back_online_lock.release()
+
+
 def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
-    """The conversations of info["missed"] to tell, once per "up" (its epoch is persisted first:
-    a crash in between means no message, never two). Only ids Joi's own policy knows (allowed
-    senders, the owner, configured groups): mesh naming an id is never enough."""
+    """The conversations of info["missed"] to tell, once per "up" (its epoch) or per lifecycle
+    "missed" (its report_id): persisted first, so a crash in between means no message, never two.
+    Only ids Joi's own policy knows (allowed senders, the owner, configured groups): mesh naming
+    an id is never enough."""
     missed = info.get("missed") or {}
     if not missed:
         return {}
-    epoch = info.get("epoch")
+    report_id = info.get("report_id")
+    key, guard = ("offline_notice_report", report_id) if report_id else ("offline_notice_epoch", info.get("epoch"))
     with _offline_notice_lock:
-        if epoch and memory.get_state("offline_notice_epoch") == epoch:
-            logger.info("Missed conversations of this up already handled", extra={
-                "epoch": epoch[:8], "action": "back_online_missed_repeat",
+        if guard and memory.get_state(key) == guard:
+            logger.info("Missed conversations of this report already handled", extra={
+                "report": guard[:8], "from": "missed" if report_id else "up", "action": "back_online_missed_repeat",
             })
             return {}
-        if epoch:
-            memory.set_state("offline_notice_epoch", epoch)
+        if guard:
+            memory.set_state(key, guard)
     known = set(policy_manager.get_allowed_senders()) | set(policy_manager.get_groups())
     if owner_id:
         known.add(owner_id)
@@ -2411,7 +2510,8 @@ def _apply_message_status(payload: Optional[dict]) -> Tuple[int, dict]:
 
 def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
     """shutting_down: mesh offline, the listed rows become dropped. up: mesh online, start the
-    resend pass (then the online hook) in the background, answer at once."""
+    resend pass (then the online hook) in the background, answer at once. missed: "I was offline"
+    to the conversations whose messages mesh's forwarder gave up on, in the background."""
     if payload is None:
         return 400, {"status": "error", "error": "invalid_json"}
     event = payload.get("event")
@@ -2457,6 +2557,25 @@ def _apply_mesh_lifecycle(payload: Optional[dict]) -> Tuple[int, dict]:
         _start_resend_pass(epoch, online_info=info)
         logger.info("Mesh up: resend pass started", extra={"epoch": epoch[:8], "action": "mesh_up"})
         return 200, {"status": "ok"}
+    if event == "missed":
+        report_id = payload.get("report_id")
+        missed = payload.get("missed")
+        if not isinstance(report_id, str) or not report_id or len(report_id) > 64:
+            return 400, {"status": "error", "error": "invalid_report_id"}
+        if not isinstance(missed, dict):
+            return 400, {"status": "error", "error": "invalid_missed"}
+        info = {
+            "online_at": _now_ms(),
+            "missed": {cid: n for cid, n in missed.items() if isinstance(n, int) and not isinstance(n, bool) and n > 0},
+            "report_id": report_id,
+        }
+        if info["missed"]:
+            _start_missed_notices(info)
+        logger.info("Mesh reported lost inbound messages", extra={
+            "report_id": report_id[:8], "conversations": len(info["missed"]),
+            "messages": sum(info["missed"].values()), "action": "mesh_missed",
+        })
+        return 200, {"status": "ok"}
     return 400, {"status": "error", "error": "invalid_event"}
 
 
@@ -2470,7 +2589,7 @@ async def mesh_message_status(request: Request):
 
 @app.post("/api/v1/mesh/lifecycle")
 async def mesh_lifecycle(request: Request):
-    """Mesh pushes a lifecycle event: {event: up|shutting_down, epoch, unsent: [ids]}."""
+    """Mesh pushes a lifecycle event: {event: up|shutting_down|missed, epoch, ...} (api-contracts.md 3.6)."""
     payload = _push_payload(await request.body())
     code, body = await run_in_threadpool(_apply_mesh_lifecycle, payload)
     return JSONResponse(status_code=code, content=body)

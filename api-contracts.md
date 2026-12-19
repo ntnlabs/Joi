@@ -382,7 +382,9 @@ Pushes policy config from Joi to mesh. Mesh applies in memory (no disk persisten
 > when `outage_ms < backlog_drop_after_ms` and all dropped otherwise (judged by the envelope's
 > server receive time; messages sent after signal-cli started are delivered either way). Joi sets
 > `outage_ms` to the longest of her own unhandled downtime and mesh's current offline time, `0` if
-> none. Missing or invalid values mean "deliver all". Mesh reports the dropped counts in its `up` push (3.6).
+> none. Missing or invalid values mean "deliver all". Mesh reports the dropped counts in its `up` push (3.6):
+> every dropped message from an allowed DM sender, and in a group only one Joi would have answered
+> (a participant who mentioned her or wrote `@Name`).
 
 > **Bootstrap security:** The first push (when mesh has no key) is unauthenticated. UFW restricts
 > port 8444 to Joi's Nebula IP, so unauthenticated bootstrap is safe within that constraint.
@@ -502,8 +504,9 @@ Joi counts as alive, and gives up on it after 15 min. On any other 4xx it drops 
 That is why Joi answers 200 for everything except a malformed body. Pushes keep their order.
 When Joi goes quiet, mesh's staleness flush keeps the pending state pushes (nothing is attempted
 while it holds no key; each attempt is signed anew) and drops only the pending lifecycle pushes
-(an old `up` would carry the old epoch). Joi's next config push brings the key back, and the kept
-pushes reach her ahead of the new `up`, so a message that went out is not resent.
+(an old `up` would carry the old epoch; the counts of a pending `missed` go into the next `up`).
+Joi's next config push brings the key back, and the kept pushes reach her ahead of the new `up`,
+so a message that went out is not resent.
 
 ### 3.6 Lifecycle Push: mesh -> joi
 
@@ -521,15 +524,41 @@ POST https://joi:8443/api/v1/mesh/lifecycle
   "unsent": [],
   "joi_quiet_since": 1706918000000,   // ms of mesh's last contact with Joi when this start follows a
                                       // staleness pause in the same process; otherwise null
-  "missed": {"<conversation_id>": 3}  // inbound messages dropped from Signal's backlog per conversation
-                                      // (counts only, never content); {} if none
+  "missed": {"<conversation_id>": 3}  // inbound messages lost per conversation (counts only, never
+                                      // content): dropped from Signal's backlog, plus the dropped
+                                      // forwards not reported yet (see missed below); {} if none
 }
 ```
 
 Meaning: mesh's queue started empty. Joi marks mesh online, resolves its `queued`/`stalled` rows of
 another epoch and its `dropped` rows (resend rules in `execution/joi/README.md`), then sends the
 owner's "I'm back" and an "I was offline" to every conversation in `missed` that her own policy
-knows.
+knows. A lost message counts only where Joi would have answered it: any message from an allowed DM
+sender; in a group, one from a participant that mentions Joi (Signal mention) or addresses her by
+name (`@Name` at the start or after a space, Joi's own rule; store-only senders never count). The
+conversation id is Joi's: the sender's number for a DM, the group id for a group.
+
+`missed`, pushed after mesh's forwarder gave up on inbound messages (Joi did not take them within
+one retry 10 s later, or its forward queue was full), on the next successful contact with Joi (a
+forward she takes, or her config push):
+
+```json
+{
+  "event": "missed",
+  "epoch": "<mesh epoch>",
+  "report_id": "<uuid hex>",          // new for every report; Joi handles each report once
+  "missed": {"<conversation_id>": 2}  // given-up messages per conversation since the last report
+}
+```
+
+Counted with the same rule as `up.missed`, in memory only (a mesh restart loses them; at most 1000
+conversations, more are not added and mesh logs that once). Cleared once queued. While an `up` is
+still to be pushed, mesh sends no `missed`: the `up` carries the counts, merged per conversation.
+Joi answers at once and, in the background (after a resend pass under way), sends an "I was
+offline" to every conversation in `missed` her own policy knows, with one fact line and no reasons
+("you couldn't read some messages for a few minutes"), skipping one that went on since the report
+came. The owner is covered by her message for the current start (still to come, under way, or
+handed in the last 5 minutes); otherwise she gets a curious message with the same fact line.
 
 `shutting_down`, pushed when mesh stops (SIGTERM, Signal unlinked, wrong clock):
 
@@ -551,9 +580,12 @@ default, `JOI_HMAC_TIMESTAMP_TOLERANCE_MS`), Joi rejects the push and shows mesh
 
 Joi's answers: 200 `{"status": "ok"}`; 400 `invalid_json` (body is not a JSON object), 400
 `invalid_epoch` (`up` without a non-empty string `epoch`), 400 `invalid_unsent` (`shutting_down`
-where `unsent` is not a list), 400 `invalid_event` (`event` is neither `up` nor `shutting_down`).
-Other values inside the body are ignored, never rejected. The resend pass after `up` runs in the
-background; the answer does not wait for it. Retry rules are those of 3.5.
+where `unsent` is not a list), 400 `invalid_report_id` (`missed` without a non-empty string
+`report_id` of at most 64 characters), 400 `invalid_missed` (`missed` whose `missed` is not an
+object), 400 `invalid_event` (`event` is not `up`, `shutting_down` or `missed`). Other values
+inside the body are ignored, never rejected (a count that is not a positive integer is skipped).
+The resend pass after `up` and the notices after `missed` run in the background; the answer does
+not wait for them. Retry rules are those of 3.5.
 
 ---
 
@@ -589,7 +621,7 @@ Called by mesh over Nebula tunnel.
 | `/api/v1/message/inbound` | POST | HMAC | Receive message from mesh |
 | `/api/v1/document/ingest` | POST | HMAC | Receive document for RAG ingestion |
 | `/api/v1/message/status` | POST | HMAC | Delivery state push from mesh (3.5) |
-| `/api/v1/mesh/lifecycle` | POST | HMAC | `up` / `shutting_down` push from mesh (3.6) |
+| `/api/v1/mesh/lifecycle` | POST | HMAC | `up` / `shutting_down` / `missed` push from mesh (3.6) |
 
 ---
 

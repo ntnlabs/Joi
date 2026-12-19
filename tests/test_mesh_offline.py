@@ -675,8 +675,8 @@ def test_online_hook_called_after_resend_pass():
     # Task 13: the real on_mesh_online sends the owner's "I'm back" and the notices (test_back_online.py)
     real = [n for n in fns if n.name == "on_mesh_online"][0]
     called = {x.func.id for x in ast.walk(real) if isinstance(x, ast.Call) and isinstance(x.func, ast.Name)}
-    check("real on_mesh_online: owner message and notices (Task 13)",
-          {"_send_owner_back_online", "_missed_to_notify", "_send_back_online_message"} <= called, str(sorted(called)))
+    check("real on_mesh_online: owner message and notices (Task 13; the notice loop is _send_offline_notices, Task 16)",
+          {"_send_owner_back_online", "_missed_to_notify", "_send_offline_notices"} <= called, str(sorted(called)))
 
 
 # ======================= why Joi was down =======================

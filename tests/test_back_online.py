@@ -344,6 +344,7 @@ want_fns = {
     # new in Task 13
     "_record_downtime", "_take_pending_back_online", "_back_online_instructions", "_generate_back_online_message",
     "_send_back_online_message", "_send_owner_back_online", "_start_owner_back_online", "_missed_to_notify",
+    "_send_offline_notices",  # Task 16: the notice loop, shared with lifecycle "missed"
 }  # final fix wave F5: _back_online_db_failure replaced by the store's handle_db_error
 skip_vars = {"REPO_ROOT"}
 

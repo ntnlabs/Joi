@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import atexit
 import base64
 import json
@@ -30,6 +30,30 @@ def set_routing_state(state: Any) -> None:
     global _routing_state
     _routing_state = state
     logger.debug("Forwarder routing_state reference set", extra={"action": "init"})
+
+
+# Hooks set by the worker at startup: on_dropped(payload) when the forwarder gives up on an
+# inbound message, on_forwarded() after Joi took one (a successful contact)
+_on_dropped: Optional[Callable[[Dict[str, Any]], None]] = None
+_on_forwarded: Optional[Callable[[], None]] = None
+
+
+def set_forward_hooks(on_dropped: Optional[Callable[[Dict[str, Any]], None]],
+                      on_forwarded: Optional[Callable[[], None]]) -> None:
+    """Set the worker's hooks for given-up and successful inbound forwards."""
+    global _on_dropped, _on_forwarded
+    _on_dropped, _on_forwarded = on_dropped, on_forwarded
+
+
+def _run_hook(hook: Optional[Callable[..., None]], *args: Any) -> None:
+    """Call a forward hook; its failure is logged (type only), never raised into forwarding."""
+    if hook is None:
+        return
+    try:
+        hook(*args)
+    except Exception as e:  # noqa: BLE001
+        logger.error("Forward hook failed", extra={"error_type": type(e).__name__, "action": "forward_hook_error"})
+
 
 # Cache the shared secret (fallback if config_state not set)
 _hmac_secret: Optional[bytes] = None
@@ -238,6 +262,9 @@ def _forward_sync(url: str, payload: Dict[str, Any], backend_name: Optional[str]
             log_extra["action"] = "forward_dropped"
             log_extra["error"] = str(e2)
             logger.error("Forward failed after retry, dropping message", extra=log_extra)
+            _run_hook(_on_dropped, payload)  # counted for Joi's "I was offline"
+            return
+    _run_hook(_on_forwarded)  # Joi took it: dropped forwards counted so far can be reported
 
 
 def _get_conversation_id(payload: Dict[str, Any]) -> str:
@@ -280,6 +307,7 @@ def forward_to_backend(payload: Dict[str, Any], backend_name: str, backend_url: 
             "worker": worker_idx,
             "action": "forward_dropped",
         })
+        _run_hook(_on_dropped, payload)  # counted for Joi's "I was offline"
 
 
 def forward_to_joi(payload: Dict[str, Any]) -> None:
@@ -313,6 +341,7 @@ def forward_to_joi(payload: Dict[str, Any]) -> None:
             "worker": worker_idx,
             "action": "forward_dropped",
         })
+        _run_hook(_on_dropped, payload)  # counted for Joi's "I was offline"
 
 
 def forward_typing(sender: str, conversation_id: str) -> None:
