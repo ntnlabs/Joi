@@ -376,10 +376,12 @@ kept in `pending_back_online` until the owner has been told.
 - The same goes for messages mesh's forwarder gave up on (Joi down or not answering for a few
   minutes, for example during `systemctl restart joi-api` while she writes a reply): mesh reports
   them with lifecycle `missed` on its next successful contact with her (or inside its next `up`).
-  Each report is handled once (`report_id`, stored). The notice gets one fact line, "you couldn't
-  read some messages for a few minutes", and still no reasons. The owner is covered by her message
-  for the current start (still to come, under way, or handed in the last 5 minutes); otherwise she
-  gets a curious message with that fact line.
+  Each report is handled once (the last 16 `report_id`s are stored). The notice gets one fact
+  line, "you couldn't read some messages for a few minutes", and still no reasons. The owner is
+  covered by her message for the current start (still to come, under way, or handed in the last 5
+  minutes); otherwise she gets a curious message with that fact line, under the normal outbound
+  rate limit (only the start's message skips it), with its own fallback: "I couldn't read some
+  messages for a few minutes. I'm here now."
 - Only messages she would have answered count: every message from an allowed DM sender; in a group
   only one from a participant who mentioned her or wrote `@Name` (mesh applies her own rule).
 

@@ -535,6 +535,26 @@ def mesh_main():
         sw._report_forward_missed()
         settle()
         check("then reported as missed", [c["missed"] for c in joi.lifecycle("missed")] == [{OWNER: 1}], joi.lifecycle())
+        # 4. an "up" carrying dropped forwards still queued when Joi goes stale: the flush puts its
+        #    counts back (the backlog's too: Joi never got them), the next up carries them
+        joi, alive = fresh(up_pending=True, alive=False)
+        sw._count_forward_dropped(forwarded(raw(OWNER, f"v {SECRET_TEXT}")), policy)
+        sw._missed = {FRIEND2: 3}  # that run's backlog
+        sw._report_up(sw._cli_pauses)
+        queued = [(it[1].get("event"), it[1].get("missed")) for it in sw._status_notifier._items]
+        check("fix 1: up queued with the dropped forwards merged, counts cleared",
+              queued == [("up", {FRIEND2: 3, OWNER: 1})] and sw._forward_missed == {}, (queued, sw._forward_missed))
+        sw._flush_for_stale_joi()
+        check("fix 1: the flush takes the undelivered up and puts its counts back",
+              list(sw._status_notifier._items) == [] and sw._forward_missed == {FRIEND2: 3, OWNER: 1},
+              sw._forward_missed)
+        alive["alive"] = True
+        sw._missed = {FRIEND: 1}  # the next run's backlog
+        sw._report_up(sw._cli_pauses)
+        settle()
+        check("fix 1: the next up carries them with its own backlog, one push in all",
+              [(c.get("event"), c.get("missed")) for c in joi.lifecycle()] == [("up", {FRIEND: 1, FRIEND2: 3, OWNER: 1})],
+              joi.lifecycle())
 
     def test_bound():
         joi, _ = fresh()
@@ -682,12 +702,13 @@ def joi_main():
     gens = []  # (conversation_id, instruction, facts)
     sent = []  # _send_to_mesh calls
     gate = {"event": None}
+    gen_fails = {"on": False}  # generation fails (None): the fallback text goes out
 
     def fake_generate(cid, instruction, facts):
         if gate["event"] is not None:
             gate["event"].wait(10)
         gens.append((cid, instruction, list(facts)))
-        return f"gen-{uuid.uuid4().hex[:8]}"
+        return None if gen_fails["on"] else f"gen-{uuid.uuid4().hex[:8]}"
 
     def fake_send(**kw):
         sent.append(kw)
@@ -725,7 +746,7 @@ def joi_main():
     }
     want_vars = {"BACK_ONLINE_PROMPT_FILE", "BACK_ONLINE_DEFAULTS", "BACK_ONLINE_FALLBACKS", "_back_online_lock",
                  "_offline_notice_lock", "_owner_told_at", "_resend_thread", "_MESH_STICKY_REASONS",
-                 "_MISSED_FACT", "MISSED_AFTER_OWNER_TOLD_MS"}
+                 "_MISSED_FACT", "MISSED_AFTER_OWNER_TOLD_MS", "_MISSED_OWNER_FALLBACK", "MISSED_REPORTS_KEPT"}
 
     def names_of(n):
         if isinstance(n, ast.Assign):
@@ -797,6 +818,7 @@ def joi_main():
         sent.clear()
         exits.clear()
         gate["event"] = None
+        gen_fails["on"] = False
         fake_time.FIXED_MS = T0
         ns["_owner_told_at"] = None
         ns["_resend_thread"] = None
@@ -886,7 +908,51 @@ def joi_main():
         check("the next report: its own notice", notices() == [FRIEND, FRIEND], notices())
         # an up's guard (epoch) and a report's are kept apart
         check("report and up guards are separate keys",
-              mem.get_state("offline_notice_report") == "r-next" and not mem.get_state("offline_notice_epoch"))
+              json.loads(mem.get_state("offline_notice_report")) == ["r-once", "r-next"]
+              and not mem.get_state("offline_notice_epoch"), mem.get_state("offline_notice_report"))
+        # fix round 1: report threads may run in any order; A, B, then A again is still a repeat
+        reset()
+        missed({FRIEND: 1}, "r-A")
+        missed({FRIEND2: 1}, "r-B")
+        missed({FRIEND: 1}, "r-A")  # mesh's retry of A, handled after B
+        check("fix 2: A, B, A2: A notified once", notices() == [FRIEND, FRIEND2], notices())
+        for i in range(20):
+            missed({}, f"r-empty-{i}")  # empty reports store nothing
+        for i in range(17):
+            missed({GROUP: 1}, f"r-{i:02d}")
+        kept = json.loads(mem.get_state("offline_notice_report"))
+        check("fix 2: the last 16 report ids are kept, newest last",
+              ns["MISSED_REPORTS_KEPT"] == 16 and kept == [f"r-{i:02d}" for i in range(1, 17)], kept)
+        before = len(notices())
+        missed({GROUP: 1}, "r-16")
+        missed({GROUP: 1}, "r-01")
+        check("fix 2: a kept id is a repeat, one pushed out counts again",
+              len(notices()) == before, (before, len(notices())))
+        missed({GROUP: 1}, "r-00")
+        check("fix 2: an id older than the last 16 is handled again (bounded memory)", len(notices()) == before + 1)
+        # a stored value from before the list (a plain id) still counts as handled
+        reset()
+        mem.set_state("offline_notice_report", "r-plain")
+        missed({FRIEND: 1}, "r-plain")
+        missed({FRIEND: 1}, "r-new")
+        check("fix 2: a plain stored id is read as a one-element list",
+              notices() == [FRIEND] and json.loads(mem.get_state("offline_notice_report")) == ["r-plain", "r-new"])
+
+    def test_owner_missed_fallback_not_critical():
+        reset()
+        gen_fails["on"] = True
+        missed({OWNER: 1, FRIEND: 1}, "r-f")
+        texts = {kw["recipient_transport_id"]: kw["text"] for kw in sent}
+        check("test_owner_missed_fallback_not_critical: generation fails -> the owner's own fallback, "
+              "not \"I'm back.\"", texts.get(OWNER) == "I couldn't read some messages for a few minutes. I'm here now."
+              and ns.get("_MISSED_OWNER_FALLBACK") == texts.get(OWNER), texts)
+        check("the others keep the offline fallback",
+              texts.get(FRIEND) == "I was offline for a while and couldn't read messages. I'm back now.", texts)
+        crit = {kw["recipient_transport_id"]: kw.get("is_critical") for kw in sent}
+        check("the owner's missed-report message is under the outbound rate limit, like the notices",
+              crit == {OWNER: False, FRIEND: False}, crit)
+        check("still the owner kind (back_online)", [kw["kind"] for kw in sent if kw["recipient_transport_id"] == OWNER]
+              == ["back_online"])
 
     def test_waits_for_resend_pass():
         reset()
@@ -949,6 +1015,7 @@ def joi_main():
                   and getattr(r, "report_id", None) == "r-log" for r in records))
 
     tests = [test_joi_missed_event_sends_notices, test_owner_covered_by_start_message, test_missed_event_once,
+             test_owner_missed_fallback_not_critical,
              test_waits_for_resend_pass, test_malformed_body_400_else_200, test_logs_have_no_ids_or_text]
     for t in tests:
         print(f"--- {t.__name__}", flush=True)

@@ -1670,8 +1670,12 @@ _UPDATED_FACT = "you were updated"
 _SIGNAL_DOWN_FACT = "your Signal app was down; you couldn't send or receive"
 # Lifecycle "missed" (no outage known): the one fact line, no reasons
 _MISSED_FACT = "you couldn't read some messages for a few minutes"
+# The owner's message for a "missed" report when generation fails ("I'm back." would be wrong)
+_MISSED_OWNER_FALLBACK = "I couldn't read some messages for a few minutes. I'm here now."
 # A "missed" report this soon after the owner's message belongs to the outage that message told of
 MISSED_AFTER_OWNER_TOLD_MS = 5 * 60 * 1000
+# Handled "missed" report_ids kept (offline_notice_report): their threads may run in any order
+MISSED_REPORTS_KEPT = 16
 _back_online_lock = threading.Lock()  # one owner message at a time: the up hook and the keep-alive may both try
 _offline_notice_lock = threading.Lock()  # "was this up's or report's missed handled" is read and written in one step
 _last_mesh_outage: Optional[Tuple[int, int]] = None  # (since, until) of the latest mesh outage seen ending
@@ -1861,8 +1865,8 @@ def _send_owner_missed(online_at: int) -> None:
 
     Covered, nothing sent, by her message for the current start: when it is under way (the lock
     is held), still to come (pending_back_online), or was handed within MISSED_AFTER_OWNER_TOLD_MS.
-    Else owner_curious with the Signal-free fact line _MISSED_FACT, skipped when her conversation
-    went on since online_at.
+    Else owner_curious with the Signal-free fact line _MISSED_FACT (its own fallback text, under
+    the outbound rate limit), skipped when her conversation went on since online_at.
     """
     global _owner_told_at
     if not _back_online_lock.acquire(blocking=False):
@@ -1885,8 +1889,11 @@ def _send_owner_missed(online_at: int) -> None:
         owner_id = policy_manager.get_owner_id()
         if not owner_id:
             return
+        # Not critical: unlike the start's message it can come with any report, so the outbound
+        # rate limit applies (as to the others' notices)
         handed = _send_back_online_message(owner_id, "back_online", _back_online_instructions()["owner_curious"],
-                                           [_MISSED_FACT], owner_id, skip_if_traffic_since=online_at)
+                                           [_MISSED_FACT], owner_id, skip_if_traffic_since=online_at,
+                                           fallback=_MISSED_OWNER_FALLBACK)
         if handed:
             _owner_told_at = _now_ms()
         logger.info("Owner missed message handed to mesh" if handed else "Owner missed message not sent", extra={
@@ -1897,23 +1904,37 @@ def _send_owner_missed(online_at: int) -> None:
 
 
 def _missed_to_notify(info: dict, owner_id: Optional[str]) -> Dict[str, int]:
-    """The conversations of info["missed"] to tell, once per "up" (its epoch) or per lifecycle
-    "missed" (its report_id): persisted first, so a crash in between means no message, never two.
+    """The conversations of info["missed"] to tell, once per "up" (its epoch: the latest is kept) or
+    per lifecycle "missed" (its report_id: the last MISSED_REPORTS_KEPT are kept, as their threads
+    may run in any order): persisted first, so a crash in between means no message, never two.
     Only ids Joi's own policy knows (allowed senders, the owner, configured groups): mesh naming
     an id is never enough."""
     missed = info.get("missed") or {}
     if not missed:
         return {}
     report_id = info.get("report_id")
-    key, guard = ("offline_notice_report", report_id) if report_id else ("offline_notice_epoch", info.get("epoch"))
+    guard = report_id or info.get("epoch")
     with _offline_notice_lock:
-        if guard and memory.get_state(key) == guard:
+        if report_id:
+            raw = memory.get_state("offline_notice_report")
+            try:
+                seen = json.loads(raw) if raw else []
+            except ValueError:
+                seen = [raw]
+            if not isinstance(seen, list):
+                seen = [raw]
+            repeat = report_id in seen
+            if not repeat:
+                memory.set_state("offline_notice_report", json.dumps((seen + [report_id])[-MISSED_REPORTS_KEPT:]))
+        else:
+            repeat = bool(guard) and memory.get_state("offline_notice_epoch") == guard
+            if guard and not repeat:
+                memory.set_state("offline_notice_epoch", guard)
+        if repeat:
             logger.info("Missed conversations of this report already handled", extra={
                 "report": guard[:8], "from": "missed" if report_id else "up", "action": "back_online_missed_repeat",
             })
             return {}
-        if guard:
-            memory.set_state(key, guard)
     known = set(policy_manager.get_allowed_senders()) | set(policy_manager.get_groups())
     if owner_id:
         known.add(owner_id)
@@ -1992,7 +2013,7 @@ def _send_owner_back_online(source: str, signal: Optional[Tuple[Optional[int], O
                 short = False
             style = "owner_short" if short else "owner_curious"
             handed = _send_back_online_message(owner_id, "back_online", _back_online_instructions()[style], facts,
-                                               owner_id)
+                                               owner_id, is_critical=True)
         except _DB_ERRORS:
             raise  # Joi stops: no write to a failing store
         except Exception:
@@ -2031,7 +2052,8 @@ def _start_owner_back_online(source: str) -> None:
 
 
 def _send_back_online_message(conversation_id: str, kind: str, instruction: str, facts: List[str],
-                              owner_id: Optional[str], skip_if_traffic_since: Optional[int] = None) -> bool:
+                              owner_id: Optional[str], skip_if_traffic_since: Optional[int] = None,
+                              fallback: Optional[str] = None, is_critical: bool = False) -> bool:
     """Generate one back_online / offline_notice message and hand it to mesh; True when the outbox took it.
 
     Generated through the message queue (normal priority: people's messages go first); on failure
@@ -2041,6 +2063,8 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
     skip_if_traffic_since (ms): nothing is sent (False) when the conversation stored any message,
     in or out, since then: checked right before generating and again before the hand-off, so an
     "I was offline" never arrives after she already answered there.
+    fallback: the text when generation fails (default: BACK_ONLINE_FALLBACKS[kind]). is_critical:
+    past the outbound rate limit (the owner's one message per start, like the alert it replaces).
     A DB error stops Joi (handle_db_error, exit 78; in the queue worker, whose errors come back
     without their type). Nothing raises after _send_to_mesh returned, except a DB error.
     """
@@ -2083,7 +2107,7 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
     if skipped:
         return False
     if not text:
-        text = BACK_ONLINE_FALLBACKS[kind]
+        text = fallback or BACK_ONLINE_FALLBACKS[kind]
         logger.warning("Back-online: plain fallback text", extra={"kind": kind, "action": "back_online_fallback"})
     original_en = text
     lang = get_translate_lang_by_id(conversation_id)
@@ -2105,7 +2129,7 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
                                          id=conversation_id),
         text=text,
         reply_to=None,
-        is_critical=kind == "back_online",  # one per start, like the alert it replaces
+        is_critical=is_critical,
         kind=kind,
         meta={"original_en": original_en},
         message_id=message_id,

@@ -15,8 +15,11 @@ logger = logging.getLogger("mesh.policy")
 # --- Joi's rule for "addressed by name in a group" ---
 # A copy of Joi's own rule, which decides whether she answers a group message: _build_address_regex,
 # _is_addressing_joi and JOI_NAME_DEFAULT in execution/joi/api/server.py, applied to the text after
-# her sanitize_input (control characters removed, NFKC; not its length cut: evaluate_inbound refuses
-# longer texts). Keep the two in sync: tests/test_missed_notices.py compares them.
+# her sanitize_input (control characters removed, NFKC). Keep the two in sync:
+# tests/test_missed_notices.py compares them. Her length cut (JOI_MAX_INPUT_LENGTH) is not copied:
+# the rule assumes it matches the validation.max_text_length Joi pushes to mesh (both default 1500),
+# so evaluate_inbound refuses every longer text. The backlog path does not run evaluate_inbound: a
+# mismatch there can only cause a spurious notice (an "@Name" past Joi's cut).
 JOI_NAME_DEFAULT = ["Joi"]  # Joi's names when the message carries no group_names
 _CTRL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')  # as Joi's sanitize_input
 
