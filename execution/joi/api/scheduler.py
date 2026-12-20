@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
+from memory.consolidation import _redact_convo_id
+
 # DB errors from either driver (sqlcipher3's classes are not stdlib subclasses) and the one policy
 # for them (memory/store.py: a lock is skipped, or waited out where a skip would lose data
 # (db_wait_on_lock); a lock stuck for 10 minutes and any other DB error: exit 78)
@@ -1353,7 +1355,7 @@ class Scheduler:
         this after a successful mesh send marks the notice as delivered.
         If the flag was already False, this is a no-op write.
 
-        See plan: /home/peter/.claude/plans/cryptic-inventing-pnueli.md (Task 4).
+        See the plan, Task 4.
         """
         self._wind_orchestrator.state_manager.update_state(
             conversation_id,
@@ -1684,8 +1686,7 @@ class Scheduler:
 
                     logger.info("Reminder sent", extra={
                         "reminder_id": reminder.id,
-                        "title": reminder.title[:30],
-                        "conversation_id": reminder.conversation_id,
+                        "conversation_id": self._log_convo(reminder.conversation_id),
                         "recurring": is_recurring,
                         "late_label": bool(label),
                         "action": "reminder_sent",
@@ -1693,7 +1694,7 @@ class Scheduler:
                 else:
                     logger.error("Reminder: failed to send", extra={
                         "reminder_id": reminder.id,
-                        "conversation_id": reminder.conversation_id,
+                        "conversation_id": self._log_convo(reminder.conversation_id),
                         "action": "reminder_send_fail",
                     })
 
@@ -1702,6 +1703,12 @@ class Scheduler:
                     "reminder_id": reminder.id,
                     "error": str(e),
                 }, exc_info=True)
+
+    def _log_convo(self, conversation_id: str) -> str:
+        """Conversation id for a log line: redacted in privacy mode."""
+        if self._policy_manager and self._policy_manager.is_privacy_mode():
+            return _redact_convo_id(conversation_id)
+        return conversation_id
 
     def _check_note_reminders(self):
         """Check for notes with a past remind_at and send soft notifications.
@@ -1763,14 +1770,14 @@ class Scheduler:
                         self._note_manager.clear_remind_at(note.id)
                     logger.info("Note reminder sent", extra={
                         "note_id": note.id,
-                        "conversation_id": note.conversation_id,
+                        "conversation_id": self._log_convo(note.conversation_id),
                         "late_label": bool(label),
                         "action": "note_reminder_sent",
                     })
                 else:
                     logger.error("Note reminder: failed to send", extra={
                         "note_id": note.id,
-                        "conversation_id": note.conversation_id,
+                        "conversation_id": self._log_convo(note.conversation_id),
                         "action": "note_reminder_send_fail",
                     })
 

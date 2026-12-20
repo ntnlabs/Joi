@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from .store import MemoryStore, Message, db_wait_on_lock
+from .store import PROACTIVE_MARKERS, MemoryStore, Message, db_wait_on_lock
 
 # Import prompt lookup functions
 # Add parent directory to path for config import
@@ -436,7 +436,7 @@ Corrected JSON:"""
         # [JOI-BACK] / [JOI-NOTICE] "I'm back" / "I was offline") — they are not
         # conversation and cause the LLM to confabulate dialogue around them.
         # Normal Joi replies are kept.
-        _PROACTIVE = ("[JOI-REMINDER]", "[JOI-WIND]", "[JOI-BACK]", "[JOI-NOTICE]")
+        _PROACTIVE = PROACTIVE_MARKERS
         messages = [
             m for m in messages
             if not (m.direction == "outbound"
