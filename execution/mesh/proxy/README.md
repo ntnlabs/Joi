@@ -128,8 +128,8 @@ missed watchdog cycles) mesh clears the key, empties the queue, stops signal-cli
 epoch; Joi's next config push starts signal-cli again and mesh sends `up`. The notifier keeps its
 pending state pushes (`sent`, `delivered`, `read`, `failed`; signed at each attempt, so they go out
 once Joi's push brings the key back, ahead of the new `up`) and drops only pending lifecycle pushes
-(an old `up` would carry the old epoch; a pending `missed` goes back into the counts for the new
-`up`). Its bounds stay: 1000 pushes, 15 min each.
+(an old `up` would carry the old epoch; the counts of a pending `missed` or `up` go back into the
+counts for the new `up`). Its bounds stay: 1000 pushes, 15 min each.
 
 ### Lost inbound messages ("I was offline")
 

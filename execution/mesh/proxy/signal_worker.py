@@ -594,7 +594,8 @@ _missed_reported = False  # "up" has taken _missed: a later drop is only logged
 _backlog_counts: Dict[str, int] = {}  # dropped envelopes by kind: message, receipt, typing, other
 # Inbound messages the forwarder gave up on, per conversation (counts only, in memory: a mesh
 # restart loses them), until Joi's next successful contact pushes them as lifecycle "missed", or
-# the pending "up" carries them. Also guarded by _cli_lock.
+# the pending "up" carries them. The staleness flush puts back the counts of a "missed" or "up"
+# Joi never got. Also guarded by _cli_lock.
 FORWARD_MISSED_MAX_CONVERSATIONS = 1000  # more are not added (logged once per report)
 _forward_missed: Dict[str, int] = {}
 _forward_missed_full = False  # the bound was hit (and logged) since the last report
@@ -636,8 +637,9 @@ def _flush_for_stale_joi() -> None:
     so they reach Joi once her config push brings the key back, ahead of the new "up". Without
     them Joi would resend messages that already went out. Only
     lifecycle pushes are dropped: a pending "up" carries the old epoch and would make Joi resend
-    what mesh accepts in the new one. The counts of a pending "missed" go back to the dropped
-    forwards, so the new "up" carries them. The notifier's bounds (1000 pushes, 15 min each) still hold.
+    what mesh accepts in the new one. The counts of a pending "missed" or "up" (its missed: the
+    backlog's and the dropped forwards merged into it) go back to the dropped forwards, so the new
+    "up" carries them. The notifier's bounds (1000 pushes, 15 min each) still hold.
     """
     global _outbound_epoch, _up_pending, _joi_quiet_since_ms, _cli_want, _cli_pauses
     with _cli_lock:
@@ -651,8 +653,8 @@ def _flush_for_stale_joi() -> None:
             _up_pending = True
         # In the same step, so the next bring-up's "up" (new epoch) can never be among them
         taken = _status_notifier.take(LIFECYCLE_PATH) if _status_notifier is not None else []
-        for payload in taken:
-            if payload.get("event") == "missed":
+        for payload in taken:  # Joi never got these: their lost messages are still to report
+            if payload.get("event") in ("missed", "up"):
                 _add_forward_missed_locked(payload.get("missed") or {})
         dropped_pushes = len(taken)
         _wake_cli_worker_locked()  # signal-cli stops gracefully in the worker

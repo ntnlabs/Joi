@@ -504,9 +504,9 @@ Joi counts as alive, and gives up on it after 15 min. On any other 4xx it drops 
 That is why Joi answers 200 for everything except a malformed body. Pushes keep their order.
 When Joi goes quiet, mesh's staleness flush keeps the pending state pushes (nothing is attempted
 while it holds no key; each attempt is signed anew) and drops only the pending lifecycle pushes
-(an old `up` would carry the old epoch; the counts of a pending `missed` go into the next `up`).
-Joi's next config push brings the key back, and the kept pushes reach her ahead of the new `up`,
-so a message that went out is not resent.
+(an old `up` would carry the old epoch; the counts of a pending `missed` or `up` go into the next
+`up`). Joi's next config push brings the key back, and the kept pushes reach her ahead of the new
+`up`, so a message that went out is not resent.
 
 ### 3.6 Lifecycle Push: mesh -> joi
 
@@ -546,7 +546,8 @@ forward she takes, or her config push):
 {
   "event": "missed",
   "epoch": "<mesh epoch>",
-  "report_id": "<uuid hex>",          // new for every report; Joi handles each report once
+  "report_id": "<uuid hex>",          // new for every report; Joi handles each report once (she
+                                      // keeps the last 16 ids)
   "missed": {"<conversation_id>": 2}  // given-up messages per conversation since the last report
 }
 ```
@@ -558,7 +559,9 @@ Joi answers at once and, in the background (after a resend pass under way), send
 offline" to every conversation in `missed` her own policy knows, with one fact line and no reasons
 ("you couldn't read some messages for a few minutes"), skipping one that went on since the report
 came. The owner is covered by her message for the current start (still to come, under way, or
-handed in the last 5 minutes); otherwise she gets a curious message with the same fact line.
+handed in the last 5 minutes); otherwise she gets a curious message with the same fact line (under
+the normal outbound rate limit; fallback "I couldn't read some messages for a few minutes. I'm here
+now.").
 
 `shutting_down`, pushed when mesh stops (SIGTERM, Signal unlinked, wrong clock):
 
