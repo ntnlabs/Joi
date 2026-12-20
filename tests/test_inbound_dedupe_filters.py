@@ -113,7 +113,7 @@ except ImportError as exc:
     print(f"BAD import: {exc}")
     PROACTIVE_MARKERS = None
 check("shared tuple exists", PROACTIVE_MARKERS is not None)
-MARKS = ("[JOI-WIND]", "[JOI-REMINDER]", "[JOI-BACK]", "[JOI-NOTICE]", "[JOI-ALERT]", "[JOI-WAKEUP]")
+MARKS = ("[JOI-WIND]", "[JOI-REMINDER]", "[JOI-BACK]", "[JOI-NOTICE]", "[JOI-ALERT]", "[JOI-WAKEUP]", "[JOI-NOTE-REMINDER]")
 
 
 def msg(i, text, direction="outbound"):
@@ -148,7 +148,7 @@ def test_alert_and_wakeup_skipped_in_summaries_and_mining():
 
 
 if PROACTIVE_MARKERS is not None:
-    check("shared tuple has all six", set(MARKS) <= set(PROACTIVE_MARKERS))
+    check("shared tuple has all seven", set(MARKS) <= set(PROACTIVE_MARKERS))
     test_alert_and_wakeup_skipped_in_summaries_and_mining()
 
 # ---------- 4. Joi: reminder logs carry no title and a redacted id in privacy mode ----------
