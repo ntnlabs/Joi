@@ -319,6 +319,11 @@ def load_encryption_key(key_file: Optional[str] = None) -> Optional[str]:
         return None
 
 
+# Joi's own proactive/system outbound messages: summaries and Wind tension mining skip them.
+# Lives here because consolidation, the Wind orchestrator and the API all import store already.
+PROACTIVE_MARKERS = ("[JOI-WIND]", "[JOI-REMINDER]", "[JOI-ALERT]", "[JOI-WAKEUP]", "[JOI-BACK]", "[JOI-NOTICE]")
+
+
 @dataclass
 class Message:
     """A stored message."""

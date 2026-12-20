@@ -423,9 +423,9 @@ def decay_stale_facts():
 | `inferred` | Fast (90 days) | Joi guessed, may be wrong |
 
 **Examples**:
-- `('personal', 'name', 'Peter', 0.99, 'configured')` — never decays, no `expires_at`
-- `('event', 'tire_service', 'Peter has tire service tomorrow', 0.9, 'inferred')` — `expires_at` = +36h
-- `('preference', 'coffee', 'Peter prefers black coffee', 0.8, 'inferred')` — no TTL, decays by confidence
+- `('personal', 'name', 'Adrian', 0.99, 'configured')` — never decays, no `expires_at`
+- `('event', 'tire_service', 'Adrian has tire service tomorrow', 0.9, 'inferred')` — `expires_at` = +36h
+- `('preference', 'coffee', 'Adrian prefers black coffee', 0.8, 'inferred')` — no TTL, decays by confidence
 
 ---
 

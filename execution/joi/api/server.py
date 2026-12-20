@@ -972,7 +972,7 @@ Return ONLY valid JSON, nothing else:"""
         fact_key = result["key"]
         fact_value = str(result["value"])
         if is_group and sender_name:
-            # Use sender name in key: "peter_name" instead of "name"
+            # Use sender name in key: "adrian_name" instead of "name"
             safe_name = sender_name.lower().replace(" ", "_")[:20]
             fact_key = f"{safe_name}_{result['key']}"
 

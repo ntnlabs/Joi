@@ -15,7 +15,7 @@ from typing import Callable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 # DB errors from either driver (sqlcipher3's classes are not stdlib subclasses) and the one policy for them
-from memory.store import DB_ERRORS, handle_db_error
+from memory.store import DB_ERRORS, PROACTIVE_MARKERS, handle_db_error
 
 from .config import WindConfig
 from .state import WindStateManager, _MOOD_VALENCE
@@ -1094,7 +1094,7 @@ class WindOrchestrator:
         user_messages = [
             m for m in messages
             if m.content_text and
-            not m.content_text.startswith(("[JOI-WIND]", "[JOI-REMINDER]", "[JOI-BACK]", "[JOI-NOTICE]"))
+            not m.content_text.startswith(PROACTIVE_MARKERS)
         ]
 
         newest_ts = max(m.timestamp for m in messages)

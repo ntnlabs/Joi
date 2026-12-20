@@ -30,7 +30,7 @@ Joi is a **security-focused, offline AI personal assistant** running as a Proxmo
 | 2026-02-28 | **FTS5 query filtering** - Facts and summaries injected into prompts via full-text search relevance rather than bulk loading; per-conversation consolidation model override |
 | 2026-02-26 | **GPU deployment & RAG/privacy fixes** - GPU deployment; configurable output length; RAG context visibility in debug |
 | 2026-02-20 | **Document receiving via Signal** - Users can send .txt/.md files via Signal for RAG ingestion; type/size validation, auto-forwarding to Joi, scoped knowledge storage |
-| 2026-02-20 | **Self-describing facts** - Facts include person names in values ("Peter is a developer"), unified conversation_id storage |
+| 2026-02-20 | **Self-describing facts** - Facts include person names in values ("Adrian is a developer"), unified conversation_id storage |
 | 2026-02-19 | **Count-based memory compaction** - Fixed memory drift bug: compact oldest N messages when context exceeded |
 | 2026-02-19 | **Business mode DM group knowledge** - Configurable mode (companion/business) with optional DM access to group knowledge |
 | 2026-02-19 | **Security gaps closed** - Joi HMAC fail-closed, bounded thread pool, outbound rate limiting, mesh status polling |

@@ -1747,7 +1747,7 @@ END;
 2. Scheduler checks for unacknowledged events and prompts LLM to react.
 
 3. Joi sends a message like:
-> "I felt a disturbance... someone deleted a fact about Peter liking black coffee. Was that you?"
+> "I felt a disturbance... someone deleted a fact about Adrian liking black coffee. Was that you?"
 
 **Why fun**: Gives Joi awareness of its own memory being externally modified - like a digital "someone's talking about me" sense.
 

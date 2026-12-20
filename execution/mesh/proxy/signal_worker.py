@@ -518,6 +518,22 @@ _account: str = ""
 _account_uuid: str = ""
 _dedupe_cache = MessageDedupeCache()
 
+
+def _inbound_dedupe_key(raw: Dict[str, Any]) -> Optional[str]:
+    """Stable key for a data message: signal-cli never sends serverGuid, and it re-emits cached
+    envelopes on start. Sender identity + envelope timestamp (+ group id), tagged "data" so a
+    receipt or typing envelope can never collide with it. None = cannot tell, so do not dedupe."""
+    envelope = _as_dict(raw.get("envelope"))
+    timestamp = envelope.get("timestamp")
+    sender = envelope.get("sourceUuid") or envelope.get("sourceNumber") or envelope.get("source")
+    if not isinstance(timestamp, int) or isinstance(timestamp, bool) or not isinstance(sender, str) or not sender:
+        return None
+    data_message = _as_dict(envelope.get("dataMessage"))
+    if not data_message:  # receipts, typing, sync: not a data message, never deduped
+        return None
+    group_id = _as_dict(data_message.get("groupInfo")).get("groupId")
+    return f"data|{sender}|{timestamp}|{group_id if isinstance(group_id, str) else ''}"
+
 # Signal-cli config for restart capability
 _signal_cli_bin: str = ""
 _signal_cli_config_dir: str = ""
@@ -2184,15 +2200,14 @@ def _normalize_signal_message(raw: Dict[str, Any], bot_account: str = "", bot_uu
     exception = raw.get("exception")
     if isinstance(exception, dict):
         exc_type = exception.get("type", "Unknown")
-        exc_msg = exception.get("message", "")
         if exc_type == "UntrustedIdentityException":
             logger.warning("UNTRUSTED IDENTITY - run: signal-cli trust <uuid>", extra={
                 "exception_type": exc_type,
-                "exc_message": exc_msg,
                 "action": "untrusted_identity"
             })
         else:
-            logger.warning("Signal exception", extra={"exception_type": exc_type, "exc_message": exc_msg})
+            # Type only: signal-cli's text can carry phone numbers
+            logger.warning("Signal exception", extra={"exception_type": exc_type})
         return None
 
     envelope = _as_dict(raw.get("envelope"))
@@ -2496,7 +2511,8 @@ def main() -> None:
 
                     # Dedupe check - drop if we've seen this message_id before
                     message_id = payload.get("message_id")
-                    if not _dedupe_cache.check_and_add(message_id):
+                    dedupe_key = _inbound_dedupe_key(msg) or message_id
+                    if not _dedupe_cache.check_and_add(dedupe_key):
                         logger.info("Dropping duplicate message", extra={"message_id": message_id, "action": "dedupe_drop"})
                         continue
 
