@@ -349,7 +349,7 @@ class WindOrchestrator:
                 should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold = self.check_impulse(conversation_id, now)
                 results.append((conversation_id, should_send, skip_reason, topic, score, accumulated_impulse, threshold_offset, threshold))
             except DB_ERRORS as e:
-                handle_db_error(e, "check_impulse_db_fail")  # exit 78 (ids only, never the error text)
+                handle_db_error(e, "check_impulse_db_fail")  # damage: exit 78; a lock: skipped, next tick retries (ids only, never the error text)
                 results.append((conversation_id, False, "db_error", None, 0.0, 0.0, 0.0, self.config.impulse_threshold))
             except Exception as e:
                 logger.error(

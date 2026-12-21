@@ -414,6 +414,7 @@ ns = {
     # final fix wave: the one DB-error policy (F5) and the label shared with the scheduler (F6)
     "handle_db_error": getattr(store_mod, "handle_db_error", None),
     "db_wait_on_lock": store_mod.db_wait_on_lock,  # Task 15: the wait tier
+    "_is_locked": store_mod._is_locked, "PROACTIVE_MARKERS": store_mod.PROACTIVE_MARKERS,  # final fix wave 2
     "delay_label": getattr(__import__("api.scheduler", fromlist=["x"]), "delay_label", None),
 }
 exec(compile(ast.Module(body=vars_ + fns, type_ignores=[]), SERVER, "exec"), ns)
