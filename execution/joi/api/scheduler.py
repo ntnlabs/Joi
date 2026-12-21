@@ -1698,6 +1698,8 @@ class Scheduler:
                         "action": "reminder_send_fail",
                     })
 
+            except _DB_ERRORS as e:
+                handle_db_error(e, "reminder_db_fail", reminder_id=reminder.id)  # damage: exit 78; a lock: retried
             except Exception as e:
                 logger.error("Scheduler: reminder processing failed", extra={
                     "reminder_id": reminder.id,
@@ -1781,6 +1783,8 @@ class Scheduler:
                         "action": "note_reminder_send_fail",
                     })
 
+            except _DB_ERRORS as e:
+                handle_db_error(e, "note_reminder_db_fail", note_id=note.id)  # damage: exit 78; a lock: retried
             except Exception as e:
                 logger.error("Scheduler: note reminder processing failed", extra={
                     "note_id": note.id,

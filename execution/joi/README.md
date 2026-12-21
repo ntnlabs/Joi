@@ -349,9 +349,9 @@ timestamp tolerance (5 minutes by default), Joi rejects mesh's `clock_skew` push
 At each start Joi classifies the gap since `joi_last_alive_at`: updated (code commit changed),
 tamper stop, machine rebooted (boot time after the last-alive time), clean restart (her shutdown
 wrote `joi_clean_stop_at`), or crash/power cut (none of those). The clean-stop mark is the first
-thing her shutdown writes, and uvicorn gives a request still in flight (an LLM reply) at most 45 s,
-so a routine restart under load ends inside systemd's stop timeout (90 s) and still counts as
-clean. A gap longer than 76 s between two
+thing her shutdown writes, and uvicorn gives a request still in flight (an LLM reply) at most 45 s.
+A request thread may outlive that, but the mark is already written, so a restart under load still
+counts as clean (systemd's stop timeout is 90 s). A gap longer than 76 s between two
 keep-alive writes without a restart (a frozen or suspended VM) counts as a crash. The result is
 kept in `pending_back_online` until the owner has been told.
 
@@ -424,9 +424,10 @@ no write transaction is held across an LLM call, an HTTP post or a sleep, and pu
 batches of 500 rows. A step that still meets "database is locked" is skipped with a warning and
 retried by the next tick or message (the outbox, alerts, Wind, the keep-alive). Where a skip
 would lose data (the user's message and Joi's reply, an outbox row about to be posted, a sent
-record whose claim is taken, a reminder already sent, consolidation, the resend pass and the
+record whose claim is taken, the records of a reminder already sent (history, fired mark, next due time), consolidation, the resend pass and the
 "I'm back" messages) Joi waits the lock out instead. Locks failing without a break for 10
-minutes stop Joi (exit 78), as does every other database error, at once.
+minutes stop Joi (exit 78), as does every other database error, at once (after a reminder
+is handed over too: damage there stops Joi, never a second send).
 
 ### Deploying this
 

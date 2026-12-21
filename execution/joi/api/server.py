@@ -69,8 +69,8 @@ from ingestion import run_auto_ingestion, INGESTION_DIR
 from llm import OllamaClient
 from memory import MemoryConsolidator, MemoryStore
 from memory.pinning import MAX_CORE_FACTS  # import here so a bad JOI_MAX_PINNED_FACTS fails at startup
-from memory.store import (_when_label, ago_label, db_shutdown_begun, db_wait_on_lock, duration_label,
-                          handle_db_error)
+from memory.store import (PROACTIVE_MARKERS, _is_locked, _when_label, ago_label, db_shutdown_begun,
+                          db_wait_on_lock, duration_label, handle_db_error)
 
 # Import Wind module (path already set above)
 from wind import WindOrchestrator, WindConfig
@@ -1409,7 +1409,8 @@ MESH_KEEPALIVE_SECONDS = 38  # deliberately not a divisor of mesh's 60 s stalene
 # A clean stop waits this long for a keep-alive iteration under way (a 5 s ping, a 10 s config push)
 # before the store closes. Clean-stop budget, under the joi-api unit's TimeoutStopSec (systemd's
 # default 90 s): uvicorn's GRACEFUL_SHUTDOWN_SECONDS (45) + this (10) + the scheduler's and the
-# message queue's joins (5 s each) = 65 s.
+# message queue's joins (5 s each) = 65 s. Request threads (an LLM reply) may outlive the 45 s; the
+# clean-stop mark is written first, so the next start classifies the stop as clean either way.
 KEEPALIVE_JOIN_SECONDS = 10
 GRACEFUL_SHUTDOWN_SECONDS = 45  # uvicorn: in-flight requests (an LLM reply) get this long on a stop
 MESH_OFFLINE_AFTER_FAILURES = 2  # missed keep-alives in a row (~76 s)
@@ -1551,7 +1552,8 @@ def _mark_alive(stop: threading.Event) -> None:
 
     A gap of more than JOI_FROZEN_AFTER_MS since the previous write means the VM was frozen or
     suspended without a restart: that gap goes into pending_back_online first (crash), as a start
-    would record it, so the outage Joi reports and her "I'm back" cover it.
+    would record it, so the outage Joi reports and her "I'm back" cover it. The record and the new
+    time are one transaction: a lock skips both, and the next ping records the freeze once.
     """
     with _alive_lock:
         if stop.is_set():
@@ -1559,11 +1561,12 @@ def _mark_alive(stop: threading.Event) -> None:
         now = _now_ms()
         last = _state_int("joi_last_alive_at")
         if last is not None and now - last > JOI_FROZEN_AFTER_MS:
-            record, merged = _record_downtime(last, now, "crash", False)
+            record, merged = _record_downtime(last, now, "crash", False, also={"joi_last_alive_at": str(now)})
             logger.warning("Joi was frozen: the gap counts as downtime", extra={
                 "down_ms": now - last, "reason": record["reason"], "merged": merged, "action": "joi_frozen",
             })
-        memory.set_state("joi_last_alive_at", str(now))
+        else:
+            memory.set_state("joi_last_alive_at", str(now))
 
 
 def _boot_time_ms() -> Optional[int]:
@@ -1614,11 +1617,13 @@ def _classify_downtime(now_ms: int, updated: bool = False) -> Optional[dict]:
     return result
 
 
-def _record_downtime(since: int, until: int, reason: str, updated: bool) -> Tuple[dict, bool]:
+def _record_downtime(since: int, until: int, reason: str, updated: bool,
+                     also: Optional[Dict[str, str]] = None) -> Tuple[dict, bool]:
     """Store a gap of Joi's as pending_back_online, merged with one not handled yet.
 
     Merged: one record from the earliest since to the latest until, the more severe reason
     (tamper > crash > reboot > clean), updated if either was. Returns (the stored record, merged).
+    also: further state keys written in the same transaction.
     """
     record = {"since": since, "until": until, "reason": reason, "updated": bool(updated)}
     with _pending_lock:
@@ -1631,7 +1636,10 @@ def _record_downtime(since: int, until: int, reason: str, updated: bool) -> Tupl
                 "reason": max(earlier["reason"], reason, key=_DOWNTIME_SEVERITY.index),
                 "updated": bool(earlier["updated"]) or bool(updated),
             }
-        memory.set_state("pending_back_online", json.dumps(record))
+        if also:
+            memory.set_states({"pending_back_online": json.dumps(record), **also})
+        else:
+            memory.set_state("pending_back_online", json.dumps(record))
     return record, bool(raw)
 
 
@@ -2066,7 +2074,7 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
     fallback: the text when generation fails (default: BACK_ONLINE_FALLBACKS[kind]). is_critical:
     past the outbound rate limit (the owner's one message per start, like the alert it replaces).
     A DB error stops Joi (handle_db_error, exit 78; in the queue worker, whose errors come back
-    without their type). Nothing raises after _send_to_mesh returned, except a DB error.
+    without their type); the generation waits a lock out, and one that still ends it sends the fallback. Nothing raises after _send_to_mesh returned, except a DB error.
     """
     skipped = False
 
@@ -2078,6 +2086,7 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
         })
         return True
 
+    @db_wait_on_lock()  # runs in the queue worker thread: a lock is waited out (the record is taken already)
     def generate(_msg) -> Optional[str]:
         nonlocal skipped
         try:
@@ -2086,9 +2095,10 @@ def _send_back_online_message(conversation_id: str, kind: str, instruction: str,
                 return None
             return _generate_back_online_message(conversation_id, instruction, facts)
         except _DB_ERRORS as exc:
-            handle_db_error(exc, "back_online_db_fail", kind=kind)
-            skipped = True  # the policy let Joi go on (clean stop): send nothing
-            return None
+            handle_db_error(exc, "back_online_db_fail", kind=kind)  # damage: exit 78
+            if not _is_locked(exc):
+                skipped = True  # a clean stop closed the store: send nothing
+            return None  # a lock that still ended it: the plain fallback goes out
 
     try:
         text = message_queue.enqueue(
@@ -3643,10 +3653,8 @@ def _generate_proactive_message(
             include_archived=True,
         )
         if _evening_msgs:
-            # _STORAGE_PREFIXES covers every stored prefix but wakeup; wakeup outbounds
-            # use [JOI-WAKEUP] (scheduler.py) so strip that locally too without
-            # modifying the global tuple (other callers depend on its shape).
-            _strippable_prefixes = _STORAGE_PREFIXES + ("[JOI-WAKEUP] ",)
+            # _STORAGE_PREFIXES is every PROACTIVE_MARKERS entry plus a space (wakeup included)
+            _strippable_prefixes = _STORAGE_PREFIXES
             _lines = []
             for _m in _evening_msgs:
                 _text = _m.content_text or ""
@@ -3941,7 +3949,7 @@ def _translate_text(text: str, lang: str, direction: str) -> Optional[str]:
 # Storage prefixes used by Wind/reminder/alert/back-online sent actions — strip before sending to LLM.
 # Module-level so both _build_chat_messages and _generate_proactive_message
 # (evening context block) can reference the same list.
-_STORAGE_PREFIXES = ("[JOI-WIND] ", "[JOI-REMINDER] ", "[JOI-ALERT] ", "[JOI-BACK] ", "[JOI-NOTICE] ")
+_STORAGE_PREFIXES = tuple(f"{marker} " for marker in PROACTIVE_MARKERS)
 
 
 def _build_chat_messages(messages: List, is_group: bool = False) -> List[Dict[str, str]]:
