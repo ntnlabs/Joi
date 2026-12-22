@@ -99,9 +99,13 @@ All v2.0 known gaps (`Joi-architecture-v2.0.md`, "Known Gaps") must be fixed
 before v3 reaches beta:
 
 1. Config-sync cadence vs. mesh staleness watchdog (idle Joi lets mesh clear
-   the HMAC key)
-2. Unlinked Signal device not detected at runtime
-3. Failed proactive sends are silent (no retry, no awareness, no visibility)
+   the HMAC key). **Fixed in v2, 2026-12:** Joi's keep-alive every 38 s
+   re-pushes config when mesh has lost its key.
+2. Unlinked Signal device not detected at runtime. **Fixed in v2, 2026-12:**
+   mesh detects the unlink and stops for good (exit 78).
+3. Failed proactive sends are silent (no retry, no awareness, no visibility).
+   **Fixed in v2, 2026-12:** delivery states, an outbox and per-kind resend
+   rules; Wind records only once a message is sent.
 4. Failed HMAC rotations retry daily instead of hourly
 5. The scheduler freezes while a Wind or reminder message generates (no
    tamper checks, other reminders or mesh contact meanwhile)
@@ -726,6 +730,8 @@ seams; they slot in between steps.
 | How links between facts (the mesh) are found and stored | Scope, Priority |
 | VRAM planner: how autodetection tells an internal GPU from an external one, and how it sizes models it has no known values for | Planned: VRAM planner |
 | Minimum relevance for recall: its value, tuned on real data | Scope, Priority; Planned: Joi's self-facts |
+| Telling a mesh restart (deploy) apart from a real outage or a Signal problem | Decisions 2026-11-29 (offline handling) |
+| Joi's inner awareness of her own absence, beyond the "I'm back" message | Decisions 2026-11-29 (offline handling) |
 ## Decisions
 
 | Date | Decision |
@@ -774,6 +780,23 @@ seams; they slot in between steps.
 | 2026-11-22 | In a real self-fact contradiction Joi chooses, asked internally whether to change the fact or keep the old one; this runs in the end-of-day tasks as a self-refining loop. |
 | 2026-11-22 | Joi may rewrite owner-given self-facts too; the same choice applies to them. |
 | 2026-11-22 | Refining loop for self-facts: draft, then search self-facts with the message (or Wind topic) and the draft; a second, narrow pass only if a fact clears the minimum relevance. Same rule for every Turn, in the shared render stage; Wind first. |
+
+| 2026-11-24 | Delivery states between Joi and mesh: queued, stalled, sent, delivered, read; failed (final), dropped, resent. Mesh answers "queued" at once, sends in the background and pushes every state to Joi; Joi keeps an outbox. A message that never went out is handled per kind: replies, reactions and commands are resent with a delay label, reminders with a label naming their time, alerts unchanged; Wind and wake-up messages are dropped as if nothing happened. |
+| 2026-11-24 | Wind records a proactive message only once it is sent, and starts nothing new in a conversation while one is still on its way. A slow mesh means late, never repeated. |
+| 2026-11-24 | Nothing retries forever: every wait in the delivery path has a bound (mesh gives up on a message after 15 min, unsent messages are re-posted for 30 min, silent rows count as dropped after 20 min, status reports are dropped after 15 min). |
+| 2026-11-24 | Mesh shuts down gracefully: it refuses new messages, flushes its queue (at most 20 s), tells Joi which messages did not go out (at most 10 s) and stops signal-cli gently (15 s). |
+| 2026-11-24 | Joi keeps in touch with mesh every 38 s on her own thread, independent of the scheduler, and re-pushes config when mesh has lost its key. 38 s deliberately does not divide mesh's 60 s check. |
+| 2026-11-29 | A Signal unlink stops mesh for good (exit 78, no automatic restart); Joi goes offline: Wind and wake-ups pause, reminders and alerts wait, internal work runs. After a re-link nobody is notified ("relink void"). |
+| 2026-11-29 | Mesh is and always stays stateless: it never caches messages. Messages sent while Joi is down are lost by design. |
+| 2026-11-29 | signal-cli runs only while Joi is alive, so senders see "not delivered" while she is away. Joi tells mesh how long the outage was; under 15 min every waiting message is delivered, from 15 min none (no split). |
+| 2026-11-29 | Held messages say how long they waited (`[Delayed 2 days: ...]`); under 15 min no label; resent up to 72 h after the first copy. |
+| 2026-11-29 | Joi says "I'm back" to the owner on every start, in her own words with her normal context: short after a quick clean restart, curious after a longer absence, an update, a reboot, a crash or a tamper stop. It replaces the code-update alert; the tamper alert stays separate. People whose messages were dropped get a short "I was offline". The instructions live in a tunable prompt file. |
+| 2026-11-29 | In v3, the 3-day resend limit and the 15-minute threshold are derived automatically like every other tunable, not hand-set. |
+| 2026-12-06 | A clock problem is not a delivery problem: the sender's clock is checked against Signal's server receive time, mesh's own clock against Signal's delivery time. Two readings in a row more than 5 min off stop mesh for good (exit 78). |
+| 2026-12-14 | A database lock means wait, not damage. Prevent locks (no write transaction across slow work, long jobs in batches, `BEGIN IMMEDIATE` for read-then-write, 15 s busy wait); tolerate the rest (a locked step is skipped and retried; a lock stuck for 10 min, or real damage, stops Joi with exit 78). |
+| 2026-12-14 | "I was offline" in groups only when Joi was addressed. Mesh also counts forwards it had to drop while Joi was briefly down and reports them, so those senders get the message too. |
+| 2026-12-16 | Tests live in the repository under `tests/`, never only in a scratch folder. |
+| 2026-12-22 | Mesh stops itself (exit 1, fresh start by systemd) when signal-cli can no longer be restarted, instead of running "healthy but useless". |
 
 ## Related Documents
 
