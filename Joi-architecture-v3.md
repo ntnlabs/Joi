@@ -780,7 +780,6 @@ seams; they slot in between steps.
 | 2026-11-22 | In a real self-fact contradiction Joi chooses, asked internally whether to change the fact or keep the old one; this runs in the end-of-day tasks as a self-refining loop. |
 | 2026-11-22 | Joi may rewrite owner-given self-facts too; the same choice applies to them. |
 | 2026-11-22 | Refining loop for self-facts: draft, then search self-facts with the message (or Wind topic) and the draft; a second, narrow pass only if a fact clears the minimum relevance. Same rule for every Turn, in the shared render stage; Wind first. |
-
 | 2026-11-24 | Delivery states between Joi and mesh: queued, stalled, sent, delivered, read; failed (final), dropped, resent. Mesh answers "queued" at once, sends in the background and pushes every state to Joi; Joi keeps an outbox. A message that never went out is handled per kind: replies, reactions and commands are resent with a delay label, reminders with a label naming their time, alerts unchanged; Wind and wake-up messages are dropped as if nothing happened. |
 | 2026-11-24 | Wind records a proactive message only once it is sent, and starts nothing new in a conversation while one is still on its way. A slow mesh means late, never repeated. |
 | 2026-11-24 | Nothing retries forever: every wait in the delivery path has a bound (mesh gives up on a message after 15 min, unsent messages are re-posted for 30 min, silent rows count as dropped after 20 min, status reports are dropped after 15 min). |
