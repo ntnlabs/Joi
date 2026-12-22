@@ -176,7 +176,11 @@ and shows mesh as `unreachable` instead (offline after 2 missed keep-alives). Af
 new device gets no old messages, nobody is notified. Joi's own exit 78 (tamper stop, DB error) is a
 different thing and unchanged; see Joi's README.
 
-An exit code 1 after "signal-cli did not start" is normal: systemd starts mesh fresh.
+An exit code 1 after "signal-cli did not start" is normal: systemd starts mesh fresh. So is one
+after the CRITICAL "signal-cli restart failed: max attempts exceeded": once the watchdog has used
+up its 5 restarts of a dead or unresponsive signal-cli (per mesh process), mesh does not run on
+without it but stops the graceful way (`shutting_down`, reason `signal_cli_failed`; Joi goes
+offline), and systemd starts it fresh with the count at 0.
 
 ## Test Send (disabled by default)
 

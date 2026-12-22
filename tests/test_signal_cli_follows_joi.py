@@ -336,8 +336,9 @@ def watchdog_threads():
 
 
 def run_main(starter, joi, driver, alarm_seconds=15, watchdog_interval=None, restarts=None, settle=SETTLE,
-             forwarded=None, typed=None, clock=None):
-    """Run the real main() in the main thread with stubs; `driver` runs in a helper thread."""
+             forwarded=None, typed=None, clock=None, restart=None):
+    """Run the real main() in the main thread with stubs; `driver` runs in a helper thread.
+    restart: what the watchdog calls to restart signal-cli (default: a stub that records the call)."""
     fresh_state()
     sw._start_signal_cli = starter
     sw.run_http_server = lambda *a, **k: None
@@ -345,7 +346,8 @@ def run_main(starter, joi, driver, alarm_seconds=15, watchdog_interval=None, res
         sw._watchdog_loop = lambda: None
     else:
         sw.WATCHDOG_INTERVAL_SECONDS = watchdog_interval
-    sw._restart_signal_cli = lambda: (restarts.append(time.monotonic()) if restarts is not None else None) or True
+    sw._restart_signal_cli = restart or (
+        lambda: (restarts.append(time.monotonic()) if restarts is not None else None) or True)
     sw.post_to_joi = joi
     sw.forward_to_joi = (lambda p: forwarded.append(p)) if forwarded is not None else (lambda p: None)
     sw.forward_typing = ((lambda sender, conversation_id: typed.append((sender, conversation_id)))
@@ -1526,6 +1528,204 @@ def test_restart_closes_old_signal_cli_gracefully():
     check("F9: restart failures logged with their error type", "RuntimeError" in types_, types_)
 
 
+# ---------- Task 18: mesh stops itself when signal-cli can no longer be restarted ----------
+
+# What a restarted signal-cli that never works answers to listAccounts: an error or a timeout (with text)
+BROKEN_ANSWERS = [{"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": f"boom {ACCOUNT}"}},
+                  RuntimeError(f"Timeout waiting for JSON-RPC response: listAccounts. stderr: {ACCOUNT}")]
+
+
+class BrokenRpc(FakeRpc):
+    """A restarted signal-cli that never works: every listAccounts fails (the restart's check and
+    every watchdog health check), alternately with an error answer and a timeout."""
+    def __init__(self, i):
+        super().__init__()
+        self.answer = BROKEN_ANSWERS[i % 2]
+
+    def call(self, method, params, timeout=15.0):
+        if method == "listAccounts":
+            self.list_answers = [self.answer]
+        return super().call(method, params, timeout)
+
+
+class GatedJoi(FakeJoi):
+    """FakeJoi whose shutting_down push waits for `gate` (at most 3 s): the shutdown thread stays busy."""
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+
+    def __call__(self, path, payload, timeout, conversation_id=None):
+        if path == sw.LIFECYCLE_PATH and payload.get("event") == "shutting_down":
+            self.gate.wait(3)
+        return super().__call__(path, payload, timeout, conversation_id)
+
+
+def _restart_run(rpcs, joi, tail):
+    """The real main(), watchdog loop (0.1 s cycles) and _restart_signal_cli (cooldown 0), with Joi's
+    keep-alive pinging throughout (no staleness pause). Once "up" is in, the first signal-cli dies and
+    the watchdog restarts it with the next of `rpcs`; tail(ev) runs in the driver after that.
+    Returns (result, starter, restart calls, ev); a call is (result, count, shutting down, exit_now)."""
+    starter = Starter(rpcs)
+    calls = []
+    ev = {}
+    alive = threading.Event()
+    alive.set()
+
+    def restart():
+        r = ORIG["_restart_signal_cli"]()
+        calls.append((r, sw._rpc_restart_count, sw._shutting_down.is_set(), sw._exit_now.is_set()))
+        if sw._rpc_restart_count > sw.MAX_RESTART_ATTEMPTS and isinstance(joi, GatedJoi):
+            joi.gate.set()
+        return r
+
+    def keepalive():
+        while alive.is_set():
+            ping()
+            time.sleep(0.02)
+
+    def driver():
+        ready()
+        threading.Thread(target=keepalive, daemon=True).start()
+        try:
+            push()
+            wait_for(joi.ups, 5)
+            rpcs[0].alive = False  # signal-cli died
+            tail(ev)
+        finally:
+            wait_for(sw._exit_now.is_set, 5)
+            alive.clear()
+
+    saved = sw.RESTART_COOLDOWN_SECONDS
+    sw.RESTART_COOLDOWN_SECONDS = 0
+    try:
+        res = run_main(starter, joi, driver, watchdog_interval=0.1, restart=restart)
+    finally:
+        sw.RESTART_COOLDOWN_SECONDS = saved
+    return res, starter, calls, ev
+
+
+def _closed_once_15(rpcs, last_by):
+    """Each old signal-cli closed once with 15 s by the watchdog's restart; the last once by `last_by`."""
+    olds = all([c[0] for c in r.close_calls] == [15] and "_watchdog_loop" in r.close_calls[0][1] for r in rpcs[:-1])
+    last = rpcs[-1].close_calls
+    return olds and [c[0] for c in last] == [15] and last[0][1] == last_by
+
+
+def _leaks(recs):
+    return [blob(r)[:160] for r in recs if any(i in blob(r) for i in IDS) or "boom" in blob(r) or "stderr" in blob(r)]
+
+
+def test_restart_limit_stops_mesh_exit_1():
+    """5 restarts failed: the next failure stops mesh the graceful way (reason signal_cli_failed, exit 1,
+    so systemd starts a fresh mesh with its count at 0) instead of running on without signal-cli while
+    keep-alives tell Joi mesh is online."""
+    limit = sw.MAX_RESTART_ATTEMPTS
+    rpcs = [FakeRpc()] + [BrokenRpc(i) for i in range(limit)]
+    joi = GatedJoi()
+
+    def tail(ev):
+        ev["stopped"] = wait_for(sw._shutting_down.is_set, 5)
+        if not ev["stopped"]:
+            sigterm()  # mesh ran on without signal-cli: end the run
+
+    n0 = len(capture.records)
+    res, starter, calls, ev = _restart_run(rpcs, joi, tail)
+    recs = capture.records[n0:]
+    crit = [r for r in recs if r.levelno >= logging.CRITICAL]
+    standard = set(logging.LogRecord("x", logging.INFO, "x", 1, "x", (), None).__dict__) | {"message", "asctime"}
+    extras = [set(r.__dict__) - standard for r in crit]
+    check("test_restart_limit_stops_mesh_exit_1: mesh stopped itself, SystemExit(1), reason signal_cli_failed",
+          ev.get("stopped") is True and res.get("code") == 1 and res.get("reason") == "signal_cli_failed",
+          (ev, res.get("exc_obj") or res, res.get("reason")))
+    check("restart limit: 5 restarts made (6 starts with the bring-up), the 6th failure restarts nothing",
+          len(starter.starts) == limit + 1 and [c[1] for c in calls] == list(range(1, limit + 2))
+          and not any(c[0] for c in calls), (len(starter.starts), calls))
+    check("restart limit: the 6th call only started the stop (returned while the shutdown thread was busy)",
+          calls[-1:] and calls[-1][2] is True and calls[-1][3] is False, calls[-1:])
+    check("restart limit: Joi told shutting_down, reason signal_cli_failed, nothing unsent",
+          [(d.get("reason"), d.get("unsent")) for d in joi.downs()] == [("signal_cli_failed", [])], joi.downs())
+    check("restart limit: every signal-cli closed once with 15 s (the last by main() after the stop)",
+          _closed_once_15(rpcs, "MainThread"), [r.close_calls for r in rpcs])
+    check("restart limit: one CRITICAL line, action restart_failed, counts only (restarts 5, max 5)",
+          len(crit) == 1 and getattr(crit[0], "action", None) == "restart_failed"
+          and extras[0] == {"action", "restarts", "max_attempts"}
+          and getattr(crit[0], "restarts", None) == limit and getattr(crit[0], "max_attempts", None) == limit,
+          [(r.getMessage(), sorted(e)) for r, e in zip(crit, extras)])
+    check("restart limit: watchdog loop ended", res.get("watchdog_left") == 0, res.get("watchdog_left"))
+    check("restart limit: no number or signal-cli text in logs", not _leaks(recs), _leaks(recs)[:2])
+
+
+def test_restart_limit_during_shutdown_changes_nothing():
+    """A shutdown already under way (Signal unlink, wrong clock, SIGTERM) keeps its reason and exit code
+    when the restart limit is reached too: no second stop, no CRITICAL line, nothing started or closed."""
+    cases = [("signal unlinked", lambda: sw._stop_for_unlink("watchdog"), "signal_unlinked", 78),
+             ("clock skew", lambda: sw._stop_for_clock_skew(6 * 60_000), "clock_skew", 78),
+             ("SIGTERM", lambda: sw._begin_shutdown(signal.SIGTERM, None), "stop", 0)]
+    for name, begin, reason, code in cases:
+        fresh_state()
+        runs = []
+        old = FakeRpc()
+        starter = Starter([FakeRpc()])
+        saved = {n: getattr(sw, n) for n in ("_graceful_shutdown", "_start_signal_cli", "RESTART_COOLDOWN_SECONDS")}
+        try:
+            sw._graceful_shutdown = lambda signum=None: runs.append(sw._shutdown_reason)
+            sw._start_signal_cli = starter
+            sw.RESTART_COOLDOWN_SECONDS = 0
+            sw._rpc, sw._cli_state, sw._cli_want = old, "running", (0, DROP_AFTER)
+            sw._rpc_restart_count = sw.MAX_RESTART_ATTEMPTS
+            begin()
+            n0 = len(capture.records)
+            result = ORIG["_restart_signal_cli"]()
+            wait_for(lambda: runs, 1)
+            time.sleep(0.05)  # a second shutdown thread would have run by now
+            check(f"test_restart_limit_during_shutdown_changes_nothing ({name}): reason {reason}, exit {code} kept",
+                  result is False and sw._shutdown_reason == reason and sw._exit_code == code,
+                  (result, sw._shutdown_reason, sw._exit_code))
+            check(f"restart limit during shutdown ({name}): one shutdown thread", runs == [reason], runs)
+            check(f"restart limit during shutdown ({name}): nothing started, old signal-cli left for main() to close",
+                  starter.starts == [] and old.close_calls == [], (starter.starts, old.close_calls))
+            check(f"restart limit during shutdown ({name}): no CRITICAL line from the restart", criticals(n0) == [],
+                  [r.getMessage() for r in criticals(n0)])
+        finally:
+            for n, v in saved.items():
+                setattr(sw, n, v)
+            sw._rpc, sw._cli_state, sw._cli_want = None, "stopped", None
+
+
+def test_restart_below_limit_keeps_running():
+    """The boundary: 4 failed restarts, the 5th is still made and works: mesh runs on and sends."""
+    limit = sw.MAX_RESTART_ATTEMPTS
+    rpcs = [FakeRpc()] + [BrokenRpc(i) for i in range(limit - 1)] + [FakeRpc()]
+    joi = FakeJoi()
+
+    def tail(ev):
+        last = rpcs[-1]
+        ev["healthy"] = wait_for(lambda: len([c for c in last.methods("listAccounts") if "_watchdog_loop" in c[1]]) >= 3, 5)
+        ev["stopping"] = sw._shutting_down.is_set()
+        ev["count"] = sw._rpc_restart_count
+        ev["queued"] = http_out("after-restarts")
+        ev["sent"] = wait_for(lambda: joi.status("sent"), 3)
+        sigterm()
+
+    n0 = len(capture.records)
+    res, starter, calls, ev = _restart_run(rpcs, joi, tail)
+    recs = capture.records[n0:]
+    check("test_restart_below_limit_keeps_running: 5th restart made and working, mesh not stopping",
+          ev.get("healthy") is True and ev.get("stopping") is False and ev.get("count") == limit
+          and len(starter.starts) == limit + 1 and [c[0] for c in calls] == [False] * (limit - 1) + [True],
+          (ev, len(starter.starts), calls))
+    check("below limit: a message after the restarts sent by the new signal-cli",
+          ev.get("queued") == 202 and [p["message_id"] for p in joi.status("sent")] == ["after-restarts"]
+          and len(rpcs[-1].methods("send")) == 1, (ev, joi.status()))
+    check("below limit: SIGTERM -> normal stop (exit 0), reason stop",
+          res.get("returned") is True and [d.get("reason") for d in joi.downs()] == ["stop"], (res, joi.downs()))
+    check("below limit: no CRITICAL line", [r for r in recs if r.levelno >= logging.CRITICAL] == [],
+          [r.getMessage() for r in recs if r.levelno >= logging.CRITICAL])
+    check("below limit: every signal-cli closed once with 15 s (the last by main() on SIGTERM)",
+          _closed_once_15(rpcs, "MainThread"), [r.close_calls for r in rpcs])
+    check("below limit: no number or signal-cli text in logs", not _leaks(recs), _leaks(recs)[:2])
+
+
 TESTS = [
     test_no_signal_cli_before_first_push,
     test_push_starts_signal_cli_once,
@@ -1552,6 +1752,9 @@ TESTS = [
     test_watchdog_restart_resets_clock_check,  # final fix wave F2
     test_exception_envelopes_are_not_probes,  # final fix wave F2
     test_restart_closes_old_signal_cli_gracefully,  # final fix wave F9
+    test_restart_limit_stops_mesh_exit_1,  # Task 18
+    test_restart_limit_during_shutdown_changes_nothing,  # Task 18
+    test_restart_below_limit_keeps_running,  # Task 18
 ]
 
 for t in TESTS:

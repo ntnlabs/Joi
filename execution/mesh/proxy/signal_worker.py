@@ -544,7 +544,7 @@ _rpc_healthy: bool = True
 # Watchdog settings
 WATCHDOG_INTERVAL_SECONDS = 60  # Check health every 60 seconds
 WATCHDOG_TIMEOUT_SECONDS = 10  # Health check timeout
-MAX_RESTART_ATTEMPTS = 5  # Max restarts before giving up
+MAX_RESTART_ATTEMPTS = 5  # watchdog restarts per mesh process; the next failure stops mesh (exit 1)
 RESTART_COOLDOWN_SECONDS = 30  # Wait between restart attempts
 
 # Outbound: Joi's messages are accepted at once (202) and sent one at a time in the background
@@ -574,9 +574,10 @@ _clock_strikes = 0  # envelopes off in a row (under _cli_lock)
 # 0 too. None while a start is under way. Separate from _cli_started_at_ms (the bring-up's backlog rule).
 _clock_check_from_ms: Optional[int] = None
 # Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", "clock_skew", or
-# "signal_cli_failed" (signal-cli did not start after Joi's push; Joi treats it as a stop)
+# "signal_cli_failed" (signal-cli did not start after Joi's push, or the watchdog's restarts are
+# used up; Joi treats it as a stop)
 _shutdown_reason = "stop"
-_exit_code = 0  # main() exits with this once the shutdown is done (78 after an unlink or a wrong clock, 1 after a failed start)
+_exit_code = 0  # main() exits with this once the shutdown is done (78 after an unlink or a wrong clock, 1 after a failed start or restart)
 # No send can work, or may be made, after these: queued messages stay unsent and are reported at once
 _NO_SEND_REASONS = ("signal_unlinked", "clock_skew")
 _outbound_accept_lock = threading.Lock()  # the outbound route queues under it; the flush waits for it
@@ -1238,6 +1239,8 @@ def _restart_signal_cli() -> bool:
     with the strike count back at 0. signal-cli's error texts are never logged (they can carry
     phone numbers): error types and codes only.
 
+    Past MAX_RESTART_ATTEMPTS nothing is restarted: mesh stops itself (see below).
+
     Returns True if restart succeeded, False otherwise.
     """
     global _rpc, _rpc_restart_count, _rpc_healthy, _clock_check_from_ms, _clock_strikes
@@ -1246,10 +1249,17 @@ def _restart_signal_cli() -> bool:
         _rpc_restart_count += 1
 
         if _rpc_restart_count > MAX_RESTART_ATTEMPTS:
-            logger.critical("signal-cli restart failed: max attempts exceeded", extra={
-                "max_attempts": MAX_RESTART_ATTEMPTS,
-                "action": "restart_failed"
-            })
+            # Never run on without signal-cli (keep-alives would still tell Joi mesh is online): the
+            # graceful stop, reason signal_cli_failed, exit 1, so systemd starts a fresh mesh with
+            # the count at 0. It only starts the shutdown thread (nothing here waits for it under
+            # _rpc_lock); main() closes signal-cli with the 15 s wait. A shutdown already under way
+            # (unlink, wrong clock, SIGTERM) keeps its reason and exit code.
+            if _start_shutdown("signal_cli_failed", 1):
+                logger.critical("signal-cli restart failed: max attempts exceeded; stopping mesh (systemd starts it fresh)", extra={
+                    "restarts": _rpc_restart_count - 1,
+                    "max_attempts": MAX_RESTART_ATTEMPTS,
+                    "action": "restart_failed",
+                })
             return False
 
         logger.warning("Restarting signal-cli", extra={
@@ -2645,7 +2655,7 @@ def main() -> None:
             _rpc.close(timeout=SIGNAL_CLI_STOP_SECONDS)
             logger.info("signal-cli stopped", extra={"action": "signal_cli_stopped"})
     # Always the stored code: 78 after an unlink (systemd does not restart mesh), 1 after a failed
-    # signal-cli start (systemd starts mesh fresh), 0 for a normal stop
+    # signal-cli start or restart (systemd starts mesh fresh), 0 for a normal stop
     if _exit_code:
         raise SystemExit(_exit_code)
 
