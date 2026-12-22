@@ -6,6 +6,11 @@ from queue import Empty, Queue
 import time
 from typing import Any, Deque, Dict, List, Optional
 
+# The reader puts this key on every notification: the wall clock (epoch ms) when it read the line
+# from the process's stdout, i.e. when signal-cli handed it over, however late the caller gets to it.
+# The leading underscore and prefix keep it apart from signal-cli's own fields.
+RECEIVED_AT_KEY = "_mesh_received_at_ms"
+
 
 class JsonRpcStdioClient:
     def __init__(self, command: List[str]):
@@ -35,6 +40,7 @@ class JsonRpcStdioClient:
             return
         try:
             for line in self._proc.stdout:
+                received_at_ms = int(time.time() * 1000)
                 line = line.strip()
                 if not line:
                     continue
@@ -52,6 +58,7 @@ class JsonRpcStdioClient:
                     continue
 
                 if "method" in message:
+                    message[RECEIVED_AT_KEY] = received_at_ms
                     self._notifications.put(message)
         finally:
             self._stdout_closed.set()

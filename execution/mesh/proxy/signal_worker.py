@@ -30,7 +30,7 @@ from hmac_auth import (
     verify_timestamp,
     DEFAULT_TIMESTAMP_TOLERANCE_MS,
 )
-from jsonrpc_stdio import JsonRpcStdioClient
+from jsonrpc_stdio import RECEIVED_AT_KEY, JsonRpcStdioClient
 from outbound import OutboundQueue, StatusNotifier
 from policy import MeshPolicy
 
@@ -561,9 +561,10 @@ _shutdown_started = threading.Lock()  # taken once (never released): one shutdow
 # Signal unlinked this device: same exit code as Joi's tamper stop; the unit's
 # RestartPreventExitStatus=78 keeps mesh stopped until someone re-links and starts it
 UNLINKED_EXIT_CODE = 78
-# Mesh's own clock against Signal's time of delivering an envelope to this device: this many in a
-# row further off than MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good (exit 78, like the unlink). Mesh
-# runs in a controlled environment: a wrong clock is a fault, never something to work around.
+# Mesh's own clock when it read an envelope from signal-cli against Signal's time of delivering it to
+# this device: this many in a row further off than MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good (exit
+# 78, like the unlink). Mesh runs in a controlled environment: a wrong clock is a fault, never
+# something to work around.
 MESH_CLOCK_SKEW_LIMIT_MS = 5 * 60 * 1000
 MESH_CLOCK_SKEW_STRIKES = 2
 CLOCK_SKEW_EXIT_CODE = UNLINKED_EXIT_CODE
@@ -571,7 +572,8 @@ CLOCK_SKEW_FLUSH_SECONDS = 1  # after a send in progress has finished, the sende
 _clock_strikes = 0  # envelopes off in a row (under _cli_lock)
 # Mesh-clock checks start here (mesh clock, ms): BACKLOG_SETTLE_SECONDS after the current signal-cli
 # process was ready, set on EVERY start (bring-up and watchdog restart), when the strikes go back to
-# 0 too. None while a start is under way. Separate from _cli_started_at_ms (the bring-up's backlog rule).
+# 0 too. None while a start is under way. Separate from _cli_started_at_ms (the bring-up's backlog
+# rule). An envelope is judged by when it was read, not when the receive loop gets to it.
 _clock_check_from_ms: Optional[int] = None
 # Sent with the shutting_down push: "stop" (SIGTERM/SIGINT), "signal_unlinked", "clock_skew", or
 # "signal_cli_failed" (signal-cli did not start after Joi's push, or the watchdog's restarts are
@@ -1070,13 +1072,19 @@ def _carries_attachments(envelope: Dict[str, Any]) -> bool:
     return False
 
 
-def _check_mesh_clock(raw: Dict[str, Any]) -> None:
-    """Mesh's own clock against Signal's time of delivering this envelope to this device
+def _check_mesh_clock(raw: Dict[str, Any], received_at_ms: Any) -> None:
+    """Mesh's own clock at arrival against Signal's time of delivering this envelope to this device
     (serverDeliveredTimestamp). MESH_CLOCK_SKEW_STRIKES envelopes in a row further off than
     MESH_CLOCK_SKEW_LIMIT_MS stop mesh for good; any envelope within it resets the count, and one
     without a delivery time neither counts nor resets.
 
-    The start burst of every signal-cli start (bring-up or watchdog restart: until
+    `received_at_ms` is the JSON-RPC reader's stamp on the notification (RECEIVED_AT_KEY): mesh's
+    clock when it read the line from signal-cli. Never the time the receive loop gets to it: a loop
+    that falls behind (a full forward queue, a flood of store_only group messages, a long backlog)
+    is no clock fault (judged by it, any sender could stop mesh for good). A notification without
+    the stamp (any other source) is no probe: it neither counts nor resets.
+
+    The start burst of every signal-cli start (bring-up or watchdog restart: read before
     _clock_check_from_ms) is not judged: there signal-cli re-emits the cached envelopes it retries
     at every start, with their original, old delivery time. Nor is an envelope that carries
     attachments (signal-cli downloads them before handing it over, which can take minutes on a slow
@@ -1085,17 +1093,17 @@ def _check_mesh_clock(raw: Dict[str, Any]) -> None:
     attachments are the clock probes.
     """
     global _clock_strikes
-    if raw.get("exception") is not None:
+    received_at = _positive_ms(received_at_ms)
+    if received_at is None or raw.get("exception") is not None:
         return
     envelope = _as_dict(raw.get("envelope"))
     delivered = _positive_ms(envelope.get("serverDeliveredTimestamp"))
     if delivered is None or _carries_attachments(envelope):
         return
-    now = _now_ms()
     with _cli_lock:  # a watchdog restart resets the count: one step with it
-        if _clock_check_from_ms is None or now < _clock_check_from_ms:
+        if _clock_check_from_ms is None or received_at < _clock_check_from_ms:
             return
-        offset_ms = now - delivered
+        offset_ms = received_at - delivered
         if abs(offset_ms) <= MESH_CLOCK_SKEW_LIMIT_MS:
             _clock_strikes = 0
             return
@@ -2489,11 +2497,13 @@ def main() -> None:
                     continue
 
                 messages = _extract_messages([notification])
+                received_at_ms = notification.get(RECEIVED_AT_KEY)  # when the reader read it
 
                 if messages:
                     logger.debug("Received raw messages from Signal", extra={"count": len(messages)})
                 for msg in messages:
-                    _check_mesh_clock(msg)  # a wrong mesh clock stops mesh (two envelopes in a row)
+                    # a wrong mesh clock at arrival stops mesh (two envelopes in a row)
+                    _check_mesh_clock(msg, received_at_ms)
 
                     # After a long outage everything that waited on Signal's server is dropped first
                     if _drop_if_backlog(msg, policy):
