@@ -166,6 +166,10 @@ def tag_of(payload):
 
 # ---------- fakes ----------
 
+# The key the real JSON-RPC reader stamps on each notification: mesh's clock when it read the line (Task 19)
+STAMP = getattr(jsonrpc_stdio, "RECEIVED_AT_KEY", "_mesh_received_at_ms")
+
+
 class FakeRpc:
     """Stand-in for signal-cli's JSON-RPC client. health_check is the real one, over this transport."""
     health_check = jsonrpc_stdio.JsonRpcStdioClient.health_check
@@ -183,6 +187,9 @@ class FakeRpc:
         for n in backlog:
             self.notifications.put(n)
         self.pops = []  # (monotonic, got something)
+        # It has no reader thread: pop stamps a notification not stamped yet with mesh's (fake)
+        # clock, as the real reader does on reading the line (these runs handle each one as it comes)
+        self.stamp = True
         self.alive = True
         self._ts = 1700000000000
 
@@ -214,6 +221,8 @@ class FakeRpc:
             n = self.notifications.get(timeout=timeout)
         except queue.Empty:
             n = None
+        if n is not None and self.stamp:
+            n.setdefault(STAMP, sw._now_ms())
         self.pops.append((time.monotonic(), n is not None))
         return n
 
@@ -1172,14 +1181,16 @@ def _probe(kind, delivered, i):
     return typing(PEER, server_ts, delivered=delivered)
 
 
-def _clock_run(offsets, name, settle=SETTLE, hold=False):
+def _clock_run(offsets, name, settle=SETTLE, hold=False, unstamped=()):
     """Fresh envelopes after up whose delivery time is mesh's clock minus each offset (ms; None: no
     delivery time); an item may be (kind, offset) with kind typing (default), receipt or attachment.
-    hold: Joi's message "held-1" is queued first and cannot be sent (transient errors). Returns
-    (run result, joi, rpc, records, events); events["strikes"] is the count after each envelope."""
+    hold: Joi's message "held-1" is queued first and cannot be sent (transient errors). unstamped:
+    the indexes of envelopes without the reader's arrival stamp (the others are stamped on time).
+    Returns (run result, joi, rpc, records, events); events["strikes"] is the count after each envelope."""
     clock = Clock()
     T = clock.ms
     rpc = FakeRpc()
+    rpc.stamp = not unstamped
     if hold:
         rpc.send_error = {"code": -5, "message": "Rate limit exceeded"}  # transient: the message stays queued
     starter = Starter([rpc])
@@ -1199,7 +1210,10 @@ def _clock_run(offsets, name, settle=SETTLE, hold=False):
         for i, item in enumerate(offsets):
             kind, off = item if isinstance(item, tuple) else ("typing", item)
             delivered = None if off is None else clock.ms - off
-            rpc.notifications.put(_probe(kind, delivered, i))
+            n = _probe(kind, delivered, i)
+            if unstamped and i not in unstamped:
+                n[STAMP] = clock.ms
+            rpc.notifications.put(n)
             wait_for(lambda: not rpc.notifications.qsize(), 2)
             time.sleep(0.05)
             ev["strikes"].append(sw._clock_strikes)
@@ -1438,20 +1452,20 @@ def test_watchdog_restart_resets_clock_check():
         for i, n in enumerate((text(PEER, old, "cached-a", sent=old, delivered=old + 10),
                                typing(PEER2, old + 50, delivered=old + 60))):
             clock.ms = T + 100 * (i + 1)
-            sw._check_mesh_clock(_params(n))
+            sw._check_mesh_clock(_params(n), clock.ms)
         check("F2: two old cached envelopes right after a watchdog restart -> no stop, no strike",
               stops == [] and sw._clock_strikes == 0, (stops, sw._clock_strikes))
         # past the burst the check works as before
         clock.ms = T + 5_000
         for i in range(2):
-            sw._check_mesh_clock(_params(typing(PEER, clock.ms - 6 * 60_000, delivered=clock.ms - 6 * 60_000)))
+            sw._check_mesh_clock(_params(typing(PEER, clock.ms - 6 * 60_000, delivered=clock.ms - 6 * 60_000)), clock.ms)
         check("F2: after the burst two envelopes 6 min off still stop mesh", len(stops) == 1, stops)
         # a strike left from before the restart does not count after it
         _restore(saved)
         clock.ms = T + 60_000
         result, _, stops2, saved = _restart_once(FakeRpc(), clock, strikes=1)
         clock.ms = T + 60_000 + 5_000
-        sw._check_mesh_clock(_params(typing(PEER, clock.ms - 6 * 60_000, delivered=clock.ms - 6 * 60_000)))
+        sw._check_mesh_clock(_params(typing(PEER, clock.ms - 6 * 60_000, delivered=clock.ms - 6 * 60_000)), clock.ms)
         check("F2: the restart reset the strike count (one off envelope after it: no stop)",
               stops2 == [] and sw._clock_strikes == 1, (stops2, sw._clock_strikes))
     finally:
@@ -1472,14 +1486,17 @@ def test_exception_envelopes_are_not_probes():
             p = dict(_params(n))
             p["exception"] = {"message": f"decrypt failed for {PEER}", "type": exc_type}
             return p
-        sw._check_mesh_clock(failed(text(PEER, bad, "undecryptable", sent=bad, delivered=bad), "ProtocolInvalidMessageException"))
-        sw._check_mesh_clock(failed(text(PEER2, bad, "untrusted", sent=bad, delivered=bad), "UntrustedIdentityException"))
+        sw._check_mesh_clock(failed(text(PEER, bad, "undecryptable", sent=bad, delivered=bad), "ProtocolInvalidMessageException"),
+                             clock.ms)
+        sw._check_mesh_clock(failed(text(PEER2, bad, "untrusted", sent=bad, delivered=bad), "UntrustedIdentityException"),
+                             clock.ms)
         check("F2: two exception envelopes 10 min off -> no strike, no stop", stops == [] and sw._clock_strikes == 0,
               (stops, sw._clock_strikes))
-        sw._check_mesh_clock(_params(typing(PEER, bad, delivered=bad)))
-        sw._check_mesh_clock(failed(text(PEER, clock.ms, "good-but-exc", delivered=clock.ms), "ProtocolInvalidMessageException"))
+        sw._check_mesh_clock(_params(typing(PEER, bad, delivered=bad)), clock.ms)
+        sw._check_mesh_clock(failed(text(PEER, clock.ms, "good-but-exc", delivered=clock.ms), "ProtocolInvalidMessageException"),
+                             clock.ms)
         check("F2: an exception envelope does not reset the count either", sw._clock_strikes == 1, sw._clock_strikes)
-        sw._check_mesh_clock(_params(typing(PEER2, bad, delivered=bad)))
+        sw._check_mesh_clock(_params(typing(PEER2, bad, delivered=bad)), clock.ms)
         check("F2: the next real probe off -> stop", len(stops) == 1, stops)
     finally:
         _restore(saved)
@@ -1726,6 +1743,167 @@ def test_restart_below_limit_keeps_running():
     check("below limit: no number or signal-cli text in logs", not _leaks(recs), _leaks(recs)[:2])
 
 
+# ---------- Task 19: the mesh clock check measures arrival, not processing ----------
+
+# A tiny signal-cli stand-in for the real JsonRpcStdioClient: answers every call (listAccounts with
+# argv[1]), and first writes the notifications of argv[2][method] (once) or of a testEmit call's "emit"
+FAKE_SIGNAL_CLI = """
+import json, sys
+account, on_call = sys.argv[1], json.loads(sys.argv[2])
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    emit = (req.get("params") or {}).get("emit", []) if method == "testEmit" else on_call.pop(method, [])
+    for n in emit:
+        sys.stdout.write(json.dumps(n) + "\\n")
+    result = [{"number": account}] if method == "listAccounts" else {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+def real_cli(on_call=None):
+    """The real JsonRpcStdioClient (its reader thread stamps each notification) on FAKE_SIGNAL_CLI."""
+    return jsonrpc_stdio.JsonRpcStdioClient([sys.executable, "-I", "-c", FAKE_SIGNAL_CLI, ACCOUNT,
+                                             json.dumps(on_call or {})])
+
+
+class LagClock:
+    """sw._now_ms stand-in: the real clock (the one the reader stamps with) plus `lag` ms, so the
+    receive loop handles what was read `lag` ms after it was read."""
+    def __init__(self):
+        self.lag = 0
+
+    def __call__(self):
+        return real_ms() + self.lag
+
+
+class HeldForwards(list):
+    """The forwarded list whose first append holds the receive loop until `gate` (a full forward
+    queue): what signal-cli writes meanwhile waits in the client's queue, already read."""
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+
+    def append(self, p):
+        super().append(p)
+        self.gate.wait(5)
+
+
+def _no_delivery_time(n):
+    n["params"]["envelope"].pop("serverDeliveredTimestamp", None)
+    return n
+
+
+def _lagged_run(offsets, lag_ms=0, burst=False):
+    """The real client through the real receive loop. signal-cli writes "blocker" (a message whose
+    forward holds the loop), typing probes delivered at the real clock minus each offset (ms) and
+    "last" (no delivery time, no probe): the reader reads them on time, the loop gets to the probes
+    `lag_ms` late. burst: signal-cli writes them while it starts (with the sendSyncRequest answer),
+    so they are read before it is ready and handled after the start window.
+    Returns (run result, joi, records, events); events["strikes"]: the count once all were handled."""
+    clock = LagClock()
+    joi = FakeJoi()
+    forwarded = HeldForwards()
+    ev = {}
+
+    def batch():
+        now = real_ms()
+        return ([text(PEER, now, "blocker")] + [_probe("typing", now - off, i) for i, off in enumerate(offsets)]
+                + [_no_delivery_time(text(PEER2, now, "last"))])
+
+    client = real_cli({"sendSyncRequest": batch()} if burst else None)
+
+    def driver():
+        try:
+            ready()
+            push()
+            wait_for(lambda: joi.ups(), 5)
+            if not burst:
+                client.call("testEmit", {"emit": batch()}, timeout=5)
+            ev["held"] = wait_for(lambda: len(forwarded) == 1
+                                  and client._notifications.qsize() == len(offsets) + 1, 3)
+            time.sleep(0.2)  # held past the start window too
+            clock.lag = lag_ms
+            forwarded.gate.set()
+            wait_for(lambda: len(forwarded) == 2 or sw._shutting_down.is_set(), 3)
+            ev["strikes"] = sw._clock_strikes
+            if not wait_for(sw._shutting_down.is_set, 0.5):
+                sigterm()
+        finally:
+            forwarded.gate.set()
+
+    n0 = len(capture.records)
+    res = run_main(Starter([client]), joi, driver, forwarded=forwarded, clock=clock)
+    return res, joi, capture.records[n0:], ev
+
+
+def test_processing_lag_is_not_clock_skew():
+    """The receive loop falls behind (a full forward queue, a flood, a long backlog): envelopes
+    read on time but handled 10 min late are no clock fault (it was a permanent false stop)."""
+    client = real_cli()
+    try:
+        n = text(PEER, real_ms(), "stamped")
+        t0 = real_ms()
+        resp = client.call("testEmit", {"emit": [n]}, timeout=5)
+        t1 = real_ms()
+        got = client.pop_notification(timeout=2) or {}
+    finally:
+        client.close(timeout=2)
+    stamp = got.get(STAMP)
+    check("test_processing_lag_is_not_clock_skew: the real reader stamps a notification with the wall "
+          "clock (ms) when it reads the line; signal-cli's fields and the call's answer unchanged",
+          isinstance(stamp, int) and not isinstance(stamp, bool) and t0 <= stamp <= t1
+          and {k: v for k, v in got.items() if k != STAMP} == n and STAMP not in resp,
+          (stamp, t0, t1, sorted(got), sorted(resp)))
+
+    res, joi, recs, ev = _lagged_run([1_000, 2_000], lag_ms=10 * 60_000)
+    check("processing lag: two envelopes on time at arrival, handled 10 min late -> no strike, normal stop",
+          ev.get("held") is True and ev.get("strikes") == 0 and res.get("returned") is True
+          and [d.get("reason") for d in joi.downs()] == ["stop"]
+          and not [r for r in recs if r.levelno >= logging.CRITICAL]
+          and not [r for r in recs if getattr(r, "action", None) == "clock_skew_suspect"],
+          (ev, res.get("code"), joi.downs()))
+
+    res, joi, recs, ev = _lagged_run([3 * 3_600_000, 3 * 3_600_000], burst=True)
+    check("processing lag: the start burst (cached envelopes, delivered 3 h ago) read in the start "
+          "window but handled after it -> not judged, normal stop",
+          ev.get("held") is True and ev.get("strikes") == 0 and res.get("returned") is True
+          and [d.get("reason") for d in joi.downs()] == ["stop"]
+          and not [r for r in recs if r.levelno >= logging.CRITICAL],
+          (ev, res.get("code"), joi.downs()))
+
+
+def test_real_skew_at_arrival_still_stops():
+    """Off by more than 5 min at arrival, twice: exit 78, however late the loop handles them."""
+    for offsets, lag, name in (([6 * 60_000, 6 * 60_000], 0, "mesh 6 min ahead, handled at once"),
+                               ([-6 * 60_000, -6 * 60_000], 10 * 60_000,
+                                "mesh 6 min behind, handled 10 min late (+4 min at handling)")):
+        res, joi, recs, ev = _lagged_run(offsets, lag_ms=lag)
+        crit = [r for r in recs if r.levelno >= logging.CRITICAL]
+        check(f"test_real_skew_at_arrival_still_stops ({name}): exit 78, reason clock_skew, one CRITICAL line",
+              ev.get("held") is True and res.get("code") == 78
+              and [d.get("reason") for d in joi.downs()] == ["clock_skew"]
+              and len(crit) == 1 and crit[0].getMessage() == CLOCK_TEXT,
+              (ev, res.get("code"), joi.downs(), [r.getMessage() for r in crit]))
+
+
+def test_unstamped_notification_not_a_probe():
+    """A notification without the reader's stamp (any other source) is no clock probe: it neither
+    counts nor resets."""
+    res, joi, rpc, recs, ev = _clock_run([6 * 60_000, 6 * 60_000], "unstamped", unstamped={0, 1})
+    check("test_unstamped_notification_not_a_probe: two unstamped envelopes 6 min off -> no strike, normal stop",
+          (ev.get("strikes") or []) == [0, 0] and res.get("returned") is True
+          and [d.get("reason") for d in joi.downs()] == ["stop"]
+          and not [r for r in recs if getattr(r, "action", None) in ("clock_skew", "clock_skew_suspect")],
+          (ev.get("strikes"), res.get("code"), joi.downs()))
+    res, joi, rpc, recs, ev = _clock_run([6 * 60_000, 1_000, 6 * 60_000], "unstamped good", unstamped={1})
+    check("unstamped: off, an unstamped good one, off -> no reset, still two in a row: exit 78",
+          (ev.get("strikes") or [])[:2] == [1, 1] and res.get("code") == 78
+          and [d.get("reason") for d in joi.downs()] == ["clock_skew"],
+          (ev.get("strikes"), res.get("code"), joi.downs()))
+
+
 TESTS = [
     test_no_signal_cli_before_first_push,
     test_push_starts_signal_cli_once,
@@ -1755,6 +1933,9 @@ TESTS = [
     test_restart_limit_stops_mesh_exit_1,  # Task 18
     test_restart_limit_during_shutdown_changes_nothing,  # Task 18
     test_restart_below_limit_keeps_running,  # Task 18
+    test_processing_lag_is_not_clock_skew,  # Task 19
+    test_real_skew_at_arrival_still_stops,  # Task 19
+    test_unstamped_notification_not_a_probe,  # Task 19
 ]
 
 for t in TESTS:

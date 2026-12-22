@@ -301,10 +301,12 @@ signal-cli --config /var/lib/signal-cli jsonRpc --receive-mode=on-connection
 ### Mesh Clock
 
 Mesh compares its clock with Signal's time of delivering each receipt, typing indicator and message
-without attachments to it (attachments are downloaded first, which can take minutes). Skipped: the
-first 4 s after every signal-cli start, also a watchdog restart (signal-cli re-emits the envelopes
-it retries, with their old delivery time; the count of off envelopes starts again at 0), and
-envelopes signal-cli could not decrypt or whose sender is untrusted (they carry an `exception`). If two in a row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
+without attachments to it (attachments are downloaded first, which can take minutes). Mesh's clock
+is read when mesh reads the envelope from signal-cli, not when it gets round to handling it, so a
+receive loop that falls behind (a full forward queue, a flood, a long backlog) is never a clock
+problem. Skipped: envelopes read in the first 4 s after every signal-cli start, also a watchdog
+restart (signal-cli re-emits the envelopes it retries, with their old delivery time; the count of
+off envelopes starts again at 0), and envelopes signal-cli could not decrypt or whose sender is untrusted (they carry an `exception`). If two in a row are more than 5 minutes off, it logs `Mesh clock is off by more than 5 minutes; check NTP`
 (CRITICAL), tells Joi (reason `clock_skew`) and stops with exit code 78, so systemd does not
 restart it. Fix the clock (`chronyc tracking`), then `systemctl start mesh-signal-worker`.
 
