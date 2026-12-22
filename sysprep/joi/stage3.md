@@ -77,8 +77,10 @@ Install SQLCipher CLI/dev libs used by Joi memory/admin tooling, then install th
 
 ```bash
 apt install -y sqlcipher libsqlcipher-dev
-pip install sqlcipher3-binary --break-system-packages
+pip install sqlcipher3-binary==0.6.0 --break-system-packages
 ```
+
+The version is pinned: Joi's database lock handling (wait-tier connection class, rollback on a failed first write) was verified against 0.6.0. Check an existing install with `pip show sqlcipher3-binary` before upgrading it.
 
 If additional packages are still needed in your current branch/runtime, install them explicitly here (keep this section aligned with real usage and trim later when packaging improves).
 
