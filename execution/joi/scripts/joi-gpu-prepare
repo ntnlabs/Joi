@@ -1,0 +1,180 @@
+#!/bin/bash
+# joi-gpu-prepare - boot preparation of the GPUs for Ollama. See --help.
+set -u
+
+SMI_TIMEOUT=10          # seconds allowed for one nvidia-smi call
+CONTAINER=ollama        # name of the Ollama container
+CDI_FILE=/var/run/cdi/nvidia.yaml
+REFRESH_UNIT=nvidia-cdi-refresh.service
+LINE_RE='^GPU [0-9]+: .+ \(UUID: GPU-[0-9a-fA-F-]+\)$'
+
+usage() {
+    cat <<'HELP'
+NAME
+    joi-gpu-prepare - wait for the GPUs, refresh Docker's GPU list, restart Ollama
+
+SYNOPSIS
+    joi-gpu-prepare
+    joi-gpu-prepare -h | --help
+
+DESCRIPTION
+    Runs as root at boot, from a oneshot systemd unit, before joi-api starts.
+    The GPU in the Thunderbolt dock attaches minutes after boot, but the
+    NVIDIA toolkit writes the list of GPUs it hands to containers (the CDI
+    list) at boot, before the dock is up. Ollama would then run without the
+    GPU. This script:
+
+      1. waits until the expected number of GPUs is listed by nvidia-smi
+         and has stayed that way, without any error, for a stable period;
+      2. refreshes the CDI list (nvidia-cdi-refresh.service if it exists,
+         otherwise nvidia-ctk cdi generate) and checks that it names at
+         least the expected number of GPUs;
+      3. restarts the "ollama" container;
+      4. checks that nvidia-smi inside the container lists the GPUs.
+
+    Any failure ends in exit status 1, so the unit fails and joi-api is not
+    started: Joi does not run degraded. The script never touches the driver.
+
+    A healthy listing is: nvidia-smi -L exits 0 within 10 seconds, prints
+    only lines of the form "GPU n: name (UUID: GPU-...)", and lists at least
+    JOI_GPU_COUNT GPUs. Any other line (for example an "Unknown Error"
+    message) makes the listing unhealthy and restarts the stable period.
+
+    All output goes to stdout, one "joi-gpu-prepare: ..." line per event.
+    GPU UUIDs are never logged.
+
+ENVIRONMENT
+    An empty value counts as unset.
+
+    JOI_GPU_COUNT           GPUs expected, integer 0-8 (default 0). With 0
+                            the wait and the container check are skipped,
+                            and a failed list refresh is only a warning.
+    JOI_GPU_WAIT_SECONDS    give up when not ready this long after the start,
+                            1-480 (default 360)
+    JOI_GPU_STABLE_SECONDS  the listing must be healthy this long without
+                            interruption, 1-120 (default 30)
+    JOI_GPU_POLL_SECONDS    pause between polls, 1-30 (default 5)
+
+EXIT STATUS
+    0   ready
+    1   gave up: GPUs not ready in time, list refresh failed or too short,
+        Ollama restart failed, or the container sees too few GPUs
+    2   bad usage or a setting out of range; nothing was run
+
+EXAMPLES
+    JOI_GPU_COUNT=2 joi-gpu-prepare
+    JOI_GPU_COUNT=2 JOI_GPU_WAIT_SECONDS=120 JOI_GPU_STABLE_SECONDS=10 joi-gpu-prepare
+HELP
+}
+
+log() { printf 'joi-gpu-prepare: %s\n' "$*"; }
+now_ms() { date +%s%3N; }
+
+# Read setting $1 (default $2, range $3..$4) into the variable of the same name.
+setting() {
+    local name=$1 def=$2 min=$3 max=$4 val
+    val=${!name:-$def}
+    if [[ ! $val =~ ^[0-9]{1,6}$ ]] || (( 10#$val < min || 10#$val > max )); then
+        printf 'joi-gpu-prepare: bad %s=%q (integer %s-%s expected)\n' "$name" "$val" "$min" "$max" >&2
+        exit 2
+    fi
+    printf -v "$name" '%s' "$((10#$val))"
+}
+
+case $# in
+    0) ;;
+    1) case $1 in
+           -h|--help) usage; exit 0 ;;
+           *) usage >&2; exit 2 ;;
+       esac ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+setting JOI_GPU_COUNT 0 0 8
+setting JOI_GPU_WAIT_SECONDS 360 1 480
+setting JOI_GPU_STABLE_SECONDS 30 1 120
+setting JOI_GPU_POLL_SECONDS 5 1 30
+
+# Judge a listing: sets FOUND (number of GPU lines) and returns 0 if healthy.
+judge() {
+    local text=$1 rc=$2
+    FOUND=$(printf '%s\n' "$text" | grep -cE "$LINE_RE")
+    (( rc == 0 )) || return 1
+    ! printf '%s\n' "$text" | grep -qvE "$LINE_RE" || return 1
+    (( FOUND >= JOI_GPU_COUNT ))
+}
+
+names() {
+    printf '%s\n' "$1" | sed -nE 's/^GPU [0-9]+: (.*) \(UUID: .*\)$/\1/p' | paste -sd, - | sed 's/,/, /g'
+}
+
+LAST_OUT=
+if (( JOI_GPU_COUNT > 0 )); then
+    log "waiting for $JOI_GPU_COUNT GPUs (up to $JOI_GPU_WAIT_SECONDS s, stable for $JOI_GPU_STABLE_SECONDS s)"
+    start=$(now_ms)
+    healthy_since=
+    FOUND=0
+    while :; do
+        LAST_OUT=$(timeout "$SMI_TIMEOUT" nvidia-smi -L 2>&1)
+        rc=$?
+        now=$(now_ms)
+        if judge "$LAST_OUT" "$rc"; then
+            [[ -n $healthy_since ]] || healthy_since=$now
+            if (( now - healthy_since >= JOI_GPU_STABLE_SECONDS * 1000 )); then
+                break
+            fi
+        else
+            healthy_since=
+        fi
+        if (( now - start >= JOI_GPU_WAIT_SECONDS * 1000 )); then
+            log "giving up after $JOI_GPU_WAIT_SECONDS s: expected $JOI_GPU_COUNT, found $FOUND (listing healthy: no)"
+            exit 1
+        fi
+        sleep "$JOI_GPU_POLL_SECONDS"
+    done
+    log "ready: $FOUND GPUs ($(names "$LAST_OUT")) stable for $JOI_GPU_STABLE_SECONDS s"
+fi
+
+# Refresh Docker's GPU list.
+if systemctl cat "$REFRESH_UNIT" >/dev/null 2>&1; then
+    log "refreshing GPU list: systemctl restart $REFRESH_UNIT"
+    systemctl restart "$REFRESH_UNIT" >/dev/null 2>&1
+else
+    log "refreshing GPU list: nvidia-ctk cdi generate"
+    nvidia-ctk cdi generate --output="$CDI_FILE" >/dev/null 2>&1
+fi
+refresh_rc=$?
+if (( refresh_rc != 0 )); then
+    if (( JOI_GPU_COUNT > 0 )); then
+        log "giving up: GPU list refresh failed (exit $refresh_rc)"
+        exit 1
+    fi
+    log "warning: GPU list refresh failed (exit $refresh_rc)"
+fi
+if (( JOI_GPU_COUNT > 0 )); then
+    cdi=$(nvidia-ctk cdi list 2>&1)
+    in_list=$(printf '%s\n' "$cdi" | grep -c 'nvidia.com/gpu=GPU-')
+    if (( in_list < JOI_GPU_COUNT )); then
+        log "giving up: GPU list names $in_list GPUs, expected $JOI_GPU_COUNT"
+        exit 1
+    fi
+    log "GPU list names $in_list GPUs"
+fi
+
+log "restarting container $CONTAINER"
+if ! docker restart "$CONTAINER" >/dev/null 2>&1; then
+    log "giving up: docker restart $CONTAINER failed"
+    exit 1
+fi
+
+if (( JOI_GPU_COUNT > 0 )); then
+    inside=$(docker exec "$CONTAINER" nvidia-smi -L 2>&1)
+    rc=$?
+    if ! judge "$inside" "$rc"; then
+        log "giving up: container $CONTAINER does not see the GPUs: expected $JOI_GPU_COUNT, found $FOUND (listing healthy: no)"
+        exit 1
+    fi
+    log "container $CONTAINER sees $FOUND GPUs"
+fi
+log "done"
+exit 0
