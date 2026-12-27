@@ -796,6 +796,7 @@ seams; they slot in between steps.
 | 2026-12-14 | "I was offline" in groups only when Joi was addressed. Mesh also counts forwards it had to drop while Joi was briefly down and reports them, so those senders get the message too. |
 | 2026-12-16 | Tests live in the repository under `tests/`, never only in a scratch folder. |
 | 2026-12-22 | Mesh stops itself (exit 1, fresh start by systemd) when signal-cli can no longer be restarted, instead of running "healthy but useless". |
+| 2026-12-27 | A reboot prepares the machine, then Joi starts: a boot step waits until the expected number of GPUs (`JOI_GPU_COUNT`) is present and stable for 30 s (up to 6 min), refreshes Docker's GPU list and restarts Ollama; if it gives up, joi-api does not start. A GPU that disappears or appears while Joi runs is abnormal: she will tell the owner in one fixed message and stop with exit 78 (checked every 110 s; built after the external review). |
 
 ## Related Documents
 
