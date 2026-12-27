@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The tests run as an ordinary user, so "root" in the real tool is the test user here:
@@ -179,6 +180,23 @@ func TestReadRefusesASymlinkedFile(t *testing.T) {
 	}
 	if b := backups(t, path); len(b) != 0 {
 		t.Errorf("backup written: %v", b)
+	}
+}
+
+func TestPlantedFIFODoesNotHang(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mesh-policy.json")
+	if err := syscall.Mkfifo(path, 0644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := readFileSafe(path); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("read a FIFO as a file")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readFileSafe hung on a FIFO")
 	}
 }
 
