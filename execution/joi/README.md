@@ -112,7 +112,7 @@ GPU preparation at boot: `joi-gpu-prepare.service` runs before `joi-api` (a drop
 Docker's GPU list, restarts the `ollama` container and checks the container sees the GPUs.
 If it gives up (exit 1) or a setting is bad (exit 2), `joi-api` does not start. This matters
 for a Thunderbolt eGPU dock that attaches minutes late after a reboot; see
-`sysprep/maintenance.md`, "eGPU Lost". Details: `joi-gpu-prepare --help`.
+`sysprep/maintenance.md`, "eGPU Lost". Details: `/opt/joi/execution/joi/scripts/joi-gpu-prepare --help`.
 
 ### Prompts
 | Variable | Default | Description |

@@ -179,6 +179,17 @@ docker exec ollama nvidia-smi -L
 curl http://127.0.0.1:8443/health
 ```
 
+`systemctl restart` or `start` of `joi-gpu-prepare` or `joi-api` can sit silent for up to about
+6 minutes while the boot step waits for the GPUs. Do not press Ctrl-C early.
+
+**If the boot step gave up** (`joi-gpu-prepare` failed, `joi-api` not started):
+
+1. `journalctl -b -u joi-gpu-prepare` shows why (the last "giving up" line).
+2. All GPUs now listed by `nvidia-smi -L`: `sudo systemctl start joi-api`. This re-runs the failed
+   step; it blocks at least the stable window, up to `JOI_GPU_WAIT_SECONDS`.
+3. An error line or a GPU missing: follow "eGPU Lost" below.
+4. `docker restart ollama` failed: `docker ps -a`, or run `docker restart ollama` by hand to see the error.
+
 **Mesh VM:**
 ```bash
 systemctl status mesh-signal-worker
@@ -200,8 +211,12 @@ late dock at boot. If the GPU is lost while running:
 3. Reboot.
 4. Check `nvidia-smi -L` (all GPUs listed) and `systemctl status joi-gpu-prepare` (active, exited).
 
-**Never `modprobe -r nvidia` with a lost GPU.** It hangs the machine, and because the disk is
-LUKS-encrypted it cannot be rebooted remotely.
+**Never `modprobe -r nvidia` with a lost GPU.** It hangs the machine, which then needs a hard
+power-off, and because the disk is LUKS-encrypted the passphrase is asked at the console, so it
+cannot be fixed remotely.
+
+A GPU wedged so badly that `nvidia-smi` cannot even be killed is bounded only by the unit's 600 s
+start timeout (it still fails closed: `joi-api` does not start).
 
 Without a reboot (GPU is back, only Docker/Ollama is stale), re-run the step:
 `sudo systemctl restart joi-gpu-prepare && sudo systemctl start joi-api`.
