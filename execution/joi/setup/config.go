@@ -2,15 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -69,11 +72,82 @@ func writeEnvFile(path string, lines []EnvLine) error {
 	if !strings.HasSuffix(s, "\n") {
 		s += "\n"
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(s), 0644); err != nil {
-		return fmt.Errorf("write env tmp: %w", err)
+	// The env file holds the HMAC secret: a new one is 640 root:joi (joi-api reads it)
+	return writeFileKeepPerms(path, []byte(s), 0640, "", "joi")
+}
+
+// writeFileKeepPerms replaces path through a temp file and a rename, so a reader never
+// sees half a file. An existing file keeps its permission bits and owner. A new one gets
+// newMode, owned by newUser and newGroup ("" = this process's own). The temp file starts
+// as 0600 and gets the final owner and mode only before the rename, so the content is
+// never readable by more users than the target allows. Any failure leaves the target
+// untouched and removes the temp file.
+func writeFileKeepPerms(path string, data []byte, newMode os.FileMode, newUser, newGroup string) error {
+	mode, uid, gid := newMode, os.Getuid(), os.Getgid()
+	if fi, err := os.Stat(path); err == nil {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("stat %s: no owner information", path)
+		}
+		mode, uid, gid = fi.Mode().Perm(), int(st.Uid), int(st.Gid)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", path, err)
+	} else {
+		if newUser != "" {
+			u, err := user.Lookup(newUser)
+			if err != nil {
+				return fmt.Errorf("owner for new %s: %w", path, err)
+			}
+			if uid, err = strconv.Atoi(u.Uid); err != nil {
+				return fmt.Errorf("owner for new %s: %w", path, err)
+			}
+		}
+		if newGroup != "" {
+			g, err := user.LookupGroup(newGroup)
+			if err != nil {
+				return fmt.Errorf("group for new %s: %w", path, err)
+			}
+			if gid, err = strconv.Atoi(g.Gid); err != nil {
+				return fmt.Errorf("group for new %s: %w", path, err)
+			}
+		}
 	}
-	return os.Rename(tmp, path)
+
+	tmp := path + ".tmp"
+	// A temp file left by a crash is removed, never reused: it may be world-readable
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove old %s: %w", tmp, err)
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+	fail := func(step string, err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("%s %s: %w", step, tmp, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail("write", err)
+	}
+	if err := f.Chown(uid, gid); err != nil {
+		return fail("chown", err)
+	}
+	if err := f.Chmod(mode); err != nil { // after chown, exact bits whatever the umask
+		return fail("chmod", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail("sync", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("close %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("rename %s: %w", tmp, err)
+	}
+	return nil
 }
 
 // --- Policy JSON ---
@@ -159,11 +233,8 @@ func writePolicyJSON(path string, doc map[string]any) error {
 		return fmt.Errorf("marshal policy: %w", err)
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return fmt.Errorf("write policy tmp: %w", err)
-	}
-	return os.Rename(tmp, path)
+	// Holds phone numbers; joi-api rewrites it, so a new one is 600 joi:joi like hers
+	return writeFileKeepPerms(path, data, 0600, "joi", "joi")
 }
 
 // jsonToString converts a JSON value to a string based on the setting type.
