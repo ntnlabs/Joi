@@ -134,7 +134,8 @@ func openFileSafe(path string) (*os.File, error) {
 		return nil, err
 	}
 	defer syscall.Close(dfd)
-	fd, err := syscall.Openat(dfd, filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// O_NONBLOCK: a FIFO planted under the name must not hang joi-setup (no effect on files)
+	fd, err := syscall.Openat(dfd, filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -298,15 +299,22 @@ func backupFileSafe(path string) error {
 		return fmt.Errorf("backup: %w", &os.PathError{Op: "create", Path: filepath.Join(filepath.Dir(path), name), Err: err})
 	}
 	out := os.NewFile(uintptr(fd), name)
-	if _, err := io.Copy(out, src); err != nil {
+	fail := func(step string, err error) error {
 		out.Close()
-		return fmt.Errorf("backup copy %s: %w", path, err)
+		syscall.Unlinkat(dfd, name) // no partial backup left behind
+		return fmt.Errorf("backup %s %s: %w", step, path, err)
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		return fail("copy", err)
 	}
 	if err := out.Sync(); err != nil {
-		out.Close()
-		return fmt.Errorf("backup sync %s: %w", path, err)
+		return fail("sync", err)
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		syscall.Unlinkat(dfd, name)
+		return fmt.Errorf("backup close %s: %w", path, err)
+	}
+	return nil
 }
 
 // --- Policy JSON ---

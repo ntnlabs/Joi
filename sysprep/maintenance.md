@@ -18,8 +18,8 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
    `sudo sh -c 'cd /opt/joi/execution/joi/setup && go build -o joi-setup . && install -m 0755 joi-setup /opt/joi/bin/joi-setup'`.
    One-time, for the joi-setup permissions fix: an older joi-setup left its backups readable by
    every user, and saved files as `root:root`. List them with
-   `sudo ls -l /etc/default/joi-api* /var/lib/joi/policy/ /var/lib/joi/prompts/*/*.bak.* 2>/dev/null`;
-   delete old `*.bak.*` files you do not need, or `sudo chmod 600` them. `/etc/default/joi-api`
+   `sudo sh -c 'ls -l /etc/default/joi-api* /var/lib/joi/policy/ /var/lib/joi/prompts/*/*.bak.*'`
+   (a root shell, so the folder only Joi can enter is listed too); delete old `*.bak.*` files you do not need, or `sudo chmod 600` them. `/etc/default/joi-api`
    must be `-rw-r----- root joi` and `mesh-policy.json` `-rw------- joi joi`
    (fix with `chown`/`chmod` if not; the next joi-setup save sets them anyway).
    Then `sudo systemctl restart joi-api`. This first restart also runs the GPU preparation once (it
