@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,7 +28,7 @@ type EnvLine struct {
 var envKeyRe = regexp.MustCompile(`^#?([A-Z][A-Z0-9_]*)=(.*)$`)
 
 func loadEnvFile(path string) ([]EnvLine, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileSafe(path)
 	if err != nil {
 		return nil, fmt.Errorf("read env file: %w", err)
 	}
@@ -72,60 +71,182 @@ func writeEnvFile(path string, lines []EnvLine) error {
 	if !strings.HasSuffix(s, "\n") {
 		s += "\n"
 	}
-	// The env file holds the HMAC secret: a new one is 640 root:joi (joi-api reads it)
-	return writeFileKeepPerms(path, []byte(s), 0640, "", "joi")
+	// Holds the HMAC secret. Always 640 root:joi: joi-api reads it for her tamper check
+	return writeFileSafe(path, []byte(s), 0640, "", "joi")
 }
 
-// writeFileKeepPerms replaces path through a temp file and a rename, so a reader never
-// sees half a file. An existing file keeps its permission bits and owner. A new one gets
-// newMode, owned by newUser and newGroup ("" = this process's own). The temp file starts
-// as 0600 and gets the final owner and mode only before the rename, so the content is
-// never readable by more users than the target allows. Any failure leaves the target
-// untouched and removes the temp file.
-func writeFileKeepPerms(path string, data []byte, newMode os.FileMode, newUser, newGroup string) error {
-	mode, uid, gid := newMode, os.Getuid(), os.Getgid()
-	if fi, err := os.Stat(path); err == nil {
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
-			return fmt.Errorf("stat %s: no owner information", path)
-		}
-		mode, uid, gid = fi.Mode().Perm(), int(st.Uid), int(st.Gid)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat %s: %w", path, err)
-	} else {
-		if newUser != "" {
-			u, err := user.Lookup(newUser)
-			if err != nil {
-				return fmt.Errorf("owner for new %s: %w", path, err)
-			}
-			if uid, err = strconv.Atoi(u.Uid); err != nil {
-				return fmt.Errorf("owner for new %s: %w", path, err)
-			}
-		}
-		if newGroup != "" {
-			g, err := user.LookupGroup(newGroup)
-			if err != nil {
-				return fmt.Errorf("group for new %s: %w", path, err)
-			}
-			if gid, err = strconv.Atoi(g.Gid); err != nil {
-				return fmt.Errorf("group for new %s: %w", path, err)
-			}
-		}
-	}
+// --- Safe file access ---
+//
+// joi-setup runs as root, but /var/lib/joi belongs to the joi user, and joi-api (the most
+// exposed part of Joi) runs as that user. So root must never follow a symlink another
+// user could have planted, or it could be tricked into reading, writing or chowning any
+// file on the machine. Every path is opened one directory at a time; a symlink is
+// followed only inside a directory that root owns and nobody else can write. Files are
+// then opened relative to their directory, with O_NOFOLLOW.
 
-	tmp := path + ".tmp"
-	// A temp file left by a crash is removed, never reused: it may be world-readable
-	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove old %s: %w", tmp, err)
+// openDirSafe opens the absolute directory dir for the *at calls below. Errors are
+// *os.PathError, so os.IsNotExist works on them.
+func openDirSafe(dir string) (int, error) {
+	if !filepath.IsAbs(dir) {
+		return -1, &os.PathError{Op: "open", Path: dir, Err: syscall.EINVAL}
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", tmp, err)
+		return -1, &os.PathError{Op: "open", Path: "/", Err: err}
 	}
+	for _, name := range strings.Split(filepath.Clean(dir), "/") {
+		if name == "" {
+			continue
+		}
+		next, err := syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err == syscall.ELOOP || err == syscall.ENOTDIR {
+			// A symlink (or not a directory at all): follow it only where root put it
+			if !rootOnlyDir(fd) {
+				syscall.Close(fd)
+				return -1, &os.PathError{Op: "open", Path: dir, Err: fmt.Errorf("%q is a symlink or not a directory, in a directory other users can change", name)}
+			}
+			next, err = syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		}
+		syscall.Close(fd)
+		if err != nil {
+			return -1, &os.PathError{Op: "open", Path: dir, Err: err}
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// rootOnlyDir reports whether the open directory fd is owned by root and writable by
+// nobody else, so any symlink in it was put there by root.
+func rootOnlyDir(fd int) bool {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return false
+	}
+	return st.Uid == 0 && st.Mode&0o022 == 0
+}
+
+// openFileSafe opens the regular file path for reading, refusing a symlink at the file
+// and in directories other users can change.
+func openFileSafe(path string) (*os.File, error) {
+	dfd, err := openDirSafe(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(dfd)
+	fd, err := syscall.Openat(dfd, filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+	}
+	return f, nil
+}
+
+func readFileSafe(path string) ([]byte, error) {
+	f, err := openFileSafe(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func readDirSafe(dir string) ([]os.DirEntry, error) {
+	dfd, err := openDirSafe(dir)
+	if err != nil {
+		return nil, err
+	}
+	d := os.NewFile(uintptr(dfd), dir)
+	defer d.Close()
+	return d.ReadDir(-1)
+}
+
+// mkdirSafe creates the directory dir if it is missing.
+func mkdirSafe(dir string, mode uint32) error {
+	pfd, err := openDirSafe(filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(pfd)
+	if err := syscall.Mkdirat(pfd, filepath.Base(dir), mode); err != nil && err != syscall.EEXIST {
+		return &os.PathError{Op: "mkdir", Path: dir, Err: err}
+	}
+	return nil
+}
+
+// removeFileSafe removes path (a symlink itself, never its target); a missing file is fine.
+func removeFileSafe(path string) error {
+	dfd, err := openDirSafe(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dfd)
+	if err := syscall.Unlinkat(dfd, filepath.Base(path)); err != nil && err != syscall.ENOENT {
+		return &os.PathError{Op: "remove", Path: path, Err: err}
+	}
+	return nil
+}
+
+// lookupIDs turns user and group names into ids ("" = this process's own).
+func lookupIDs(userName, groupName string) (int, int, error) {
+	uid, gid := os.Getuid(), os.Getgid()
+	if userName != "" {
+		u, err := user.Lookup(userName)
+		if err != nil {
+			return 0, 0, err
+		}
+		if uid, err = strconv.Atoi(u.Uid); err != nil {
+			return 0, 0, err
+		}
+	}
+	if groupName != "" {
+		g, err := user.LookupGroup(groupName)
+		if err != nil {
+			return 0, 0, err
+		}
+		if gid, err = strconv.Atoi(g.Gid); err != nil {
+			return 0, 0, err
+		}
+	}
+	return uid, gid, nil
+}
+
+// writeFileSafe replaces path with data through a temp file in the same directory and a
+// rename, so a reader never sees half a file. The result has exactly mode and is owned
+// by userName:groupName ("" = this process's own), whatever was there before. The temp
+// file is created 0600 with O_EXCL and O_NOFOLLOW, so a planted temp file or symlink is
+// never written through, and the content is never readable by more users than the
+// final file allows. Any failure leaves the target untouched and removes the temp file.
+func writeFileSafe(path string, data []byte, mode os.FileMode, userName, groupName string) error {
+	uid, gid, err := lookupIDs(userName, groupName)
+	if err != nil {
+		return fmt.Errorf("owner for %s: %w", path, err)
+	}
+	dfd, err := openDirSafe(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dfd)
+	base := filepath.Base(path)
+	tmp := base + ".tmp"
+	// A left-over temp file (or a planted symlink) is removed, never reused
+	if err := syscall.Unlinkat(dfd, tmp); err != nil && err != syscall.ENOENT {
+		return &os.PathError{Op: "remove", Path: path + ".tmp", Err: err}
+	}
+	fd, err := syscall.Openat(dfd, tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return &os.PathError{Op: "create", Path: path + ".tmp", Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path+".tmp")
 	fail := func(step string, err error) error {
 		f.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("%s %s: %w", step, tmp, err)
+		syscall.Unlinkat(dfd, tmp)
+		return &os.PathError{Op: step, Path: path + ".tmp", Err: err}
 	}
 	if _, err := f.Write(data); err != nil {
 		return fail("write", err)
@@ -140,14 +261,52 @@ func writeFileKeepPerms(path string, data []byte, newMode os.FileMode, newUser, 
 		return fail("sync", err)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("close %s: %w", tmp, err)
+		syscall.Unlinkat(dfd, tmp)
+		return &os.PathError{Op: "close", Path: path + ".tmp", Err: err}
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("rename %s: %w", tmp, err)
+	if err := syscall.Renameat(dfd, tmp, dfd, base); err != nil {
+		syscall.Unlinkat(dfd, tmp)
+		return &os.PathError{Op: "rename", Path: path, Err: err}
 	}
 	return nil
+}
+
+// backupStamp names a backup; to the second, so two saves a minute apart never collide.
+var backupStamp = func() string { return time.Now().Format("20060102-150405") }
+
+// backupFileSafe copies path to path.bak.<stamp> as a file only root can read (0600).
+// A missing file has nothing to back up. The backup is created with O_EXCL and
+// O_NOFOLLOW, so a name planted in advance makes the backup fail instead of writing
+// through it.
+func backupFileSafe(path string) error {
+	src, err := openFileSafe(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	defer src.Close()
+	dfd, err := openDirSafe(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("backup: %w", err)
+	}
+	defer syscall.Close(dfd)
+	name := filepath.Base(path) + ".bak." + backupStamp()
+	fd, err := syscall.Openat(dfd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return fmt.Errorf("backup: %w", &os.PathError{Op: "create", Path: filepath.Join(filepath.Dir(path), name), Err: err})
+	}
+	out := os.NewFile(uintptr(fd), name)
+	if _, err := io.Copy(out, src); err != nil {
+		out.Close()
+		return fmt.Errorf("backup copy %s: %w", path, err)
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return fmt.Errorf("backup sync %s: %w", path, err)
+	}
+	return out.Close()
 }
 
 // --- Policy JSON ---
@@ -205,7 +364,7 @@ func defaultPolicyDoc() map[string]any {
 }
 
 func loadPolicyJSON(path string) (map[string]any, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileSafe(path)
 	if os.IsNotExist(err) {
 		return defaultPolicyDoc(), nil
 	}
@@ -233,8 +392,8 @@ func writePolicyJSON(path string, doc map[string]any) error {
 		return fmt.Errorf("marshal policy: %w", err)
 	}
 	data = append(data, '\n')
-	// Holds phone numbers; joi-api rewrites it, so a new one is 600 joi:joi like hers
-	return writeFileKeepPerms(path, data, 0600, "joi", "joi")
+	// Holds phone numbers, and joi-api rewrites it: always 600 joi:joi, like her own copy
+	return writeFileSafe(path, data, 0600, "joi", "joi")
 }
 
 // jsonToString converts a JSON value to a string based on the setting type.
@@ -296,7 +455,7 @@ func discoverConversations(promptsDir string) ([]*ConvOverride, error) {
 
 	for _, scope := range []string{"users", "groups"} {
 		dir := filepath.Join(promptsDir, scope)
-		entries, err := os.ReadDir(dir)
+		entries, err := readDirSafe(dir)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -323,7 +482,7 @@ func discoverConversations(promptsDir string) ([]*ConvOverride, error) {
 					convMap[key] = conv
 				}
 				// Read file content
-				content, err := os.ReadFile(filepath.Join(dir, name))
+				content, err := readFileSafe(filepath.Join(dir, name))
 				if err != nil {
 					continue
 				}
@@ -507,25 +666,6 @@ func envValue(lines []EnvLine, key, fallback string) string {
 	return fallback
 }
 
-func backupFile(path string) error {
-	stamp := time.Now().Format("20060102-1504")
-	dst := path + ".bak." + stamp
-	src, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("backup open %s: %w", path, err)
-	}
-	defer src.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return fmt.Errorf("backup create %s: %w", dst, err)
-	}
-	defer out.Close()
-	if _, err := io.Copy(out, src); err != nil {
-		return fmt.Errorf("backup copy: %w", err)
-	}
-	return nil
-}
-
 func (cfg *Config) TotalDirty() int {
 	n := cfg.HW.DirtyCount() + cfg.Wind.DirtyCount() + cfg.Security.DirtyCount()
 	for _, c := range cfg.Convos {
@@ -592,16 +732,13 @@ func (cfg *Config) Apply() error {
 				continue
 			}
 			ext := promptExts[i].ext
-			path := filepath.Join(cfg.PromptsDir, c.Scope, c.ID+ext)
-			if _, err := os.Stat(path); err == nil {
-				backups[path] = true
-			}
+			backups[filepath.Join(cfg.PromptsDir, c.Scope, c.ID+ext)] = true // missing: nothing to back up
 		}
 	}
 
 	// Backup existing files
 	for path := range backups {
-		if err := backupFile(path); err != nil {
+		if err := backupFileSafe(path); err != nil {
 			return fmt.Errorf("backup failed: %w", err)
 		}
 	}
@@ -640,13 +777,17 @@ func (cfg *Config) Apply() error {
 			ext := promptExts[i].ext
 			path := filepath.Join(cfg.PromptsDir, c.Scope, c.ID+ext)
 			if s.Deleted {
-				os.Remove(path)
-			} else {
-				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-					return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
+				if err := removeFileSafe(path); err != nil {
+					return fmt.Errorf("delete prompt: %w", err)
 				}
-				if err := os.WriteFile(path, []byte(s.Value), 0644); err != nil {
-					return fmt.Errorf("write %s: %w", path, err)
+			} else {
+				for _, dir := range []string{cfg.PromptsDir, filepath.Dir(path)} {
+					if err := mkdirSafe(dir, 0755); err != nil {
+						return fmt.Errorf("mkdir: %w", err)
+					}
+				}
+				if err := writeFileSafe(path, []byte(s.Value), 0644, "", ""); err != nil {
+					return fmt.Errorf("write prompt: %w", err)
 				}
 			}
 		}

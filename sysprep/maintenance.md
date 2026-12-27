@@ -13,9 +13,15 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
    `sudo cp /opt/joi/execution/joi/systemd/joi-gpu-prepare.service /etc/systemd/system/`,
    `sudo mkdir -p /etc/systemd/system/joi-api.service.d`,
    `sudo cp /opt/joi/execution/joi/systemd/joi-api.service.d/gpu-prepare.conf /etc/systemd/system/joi-api.service.d/`,
-   `sudo systemctl daemon-reload` (copying works for symlink installs too). If the update
-   changed `execution/joi/setup`, rebuild the settings tool (stage 3, section 4a):
-   `cd /opt/joi/execution/joi/setup && go build -o joi-setup . && sudo install -m 0755 joi-setup /opt/joi/bin/joi-setup`.
+   `sudo systemctl daemon-reload` (copying works for symlink installs too). Rebuild the
+   settings tool every time (stage 3, section 4a; quick, and offline from the module cache):
+   `sudo sh -c 'cd /opt/joi/execution/joi/setup && go build -o joi-setup . && install -m 0755 joi-setup /opt/joi/bin/joi-setup'`.
+   One-time, for the joi-setup permissions fix: an older joi-setup left its backups readable by
+   every user, and saved files as `root:root`. List them with
+   `sudo ls -l /etc/default/joi-api* /var/lib/joi/policy/ /var/lib/joi/prompts/*/*.bak.* 2>/dev/null`;
+   delete old `*.bak.*` files you do not need, or `sudo chmod 600` them. `/etc/default/joi-api`
+   must be `-rw-r----- root joi` and `mesh-policy.json` `-rw------- joi joi`
+   (fix with `chown`/`chmod` if not; the next joi-setup save sets them anyway).
    Then `sudo systemctl restart joi-api`. This first restart also runs the GPU preparation once (it
    restarts Ollama, and with `JOI_GPU_COUNT` set it waits for the GPUs, up to
    `JOI_GPU_WAIT_SECONDS`). Later restarts of joi-api do not re-run it. Check that replies still go out: send a message and see
