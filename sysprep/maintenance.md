@@ -8,7 +8,15 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
 
 1. **Joi first.** On the Joi VM: pull (the repo history was rewritten once, so
    `git fetch --prune --prune-tags` and `git reset --hard origin/main` if a plain pull complains),
-   then `sudo systemctl restart joi-api`. Check that replies still go out: send a message and see
+   then (one-time, for the GPU preparation step: skip if already done) install the unit and
+   drop-in and set `JOI_GPU_COUNT` in `/etc/default/joi-api`:
+   `sudo cp /opt/joi/execution/joi/systemd/joi-gpu-prepare.service /etc/systemd/system/`,
+   `sudo mkdir -p /etc/systemd/system/joi-api.service.d`,
+   `sudo cp /opt/joi/execution/joi/systemd/joi-api.service.d/gpu-prepare.conf /etc/systemd/system/joi-api.service.d/`,
+   `sudo systemctl daemon-reload` (copying works for symlink installs too). Then
+   `sudo systemctl restart joi-api`. This first restart also runs the GPU preparation once (it
+   restarts Ollama, and with `JOI_GPU_COUNT` set it waits for the GPUs, up to
+   `JOI_GPU_WAIT_SECONDS`). Later restarts of joi-api do not re-run it. Check that replies still go out: send a message and see
    the answer arrive. While mesh is still the old version, Joi's log shows the legacy `ok` answer
    and the message goes straight to `sent`. The owner's "I'm back" comes after this restart, once
    mesh is ready.
@@ -163,9 +171,11 @@ sudo reboot
 
 **Joi VM:**
 ```bash
+systemctl status joi-gpu-prepare
 systemctl status joi-api
 docker ps
 docker exec ollama nvidia-smi
+docker exec ollama nvidia-smi -L
 curl http://127.0.0.1:8443/health
 ```
 
@@ -174,6 +184,27 @@ curl http://127.0.0.1:8443/health
 systemctl status mesh-signal-worker
 curl http://127.0.0.1:8444/health
 ```
+
+---
+
+## eGPU Lost (Thunderbolt dock)
+
+If the Thunderbolt dock drops, even briefly, the GPU can stay lost: `nvidia-smi` reports it with
+"Unknown Error" or not at all, and Ollama falls back to the CPU. After a reboot the dock can also
+attach minutes late, so the GPU list Docker wrote at boot misses the eGPU and Ollama gets no GPU.
+`joi-gpu-prepare` (set `JOI_GPU_COUNT`) handles the
+late dock at boot. If the GPU is lost while running:
+
+1. `sudo systemctl stop joi-api`
+2. Cut the dock's power until its light goes out, then restore it.
+3. Reboot.
+4. Check `nvidia-smi -L` (all GPUs listed) and `systemctl status joi-gpu-prepare` (active, exited).
+
+**Never `modprobe -r nvidia` with a lost GPU.** It hangs the machine, and because the disk is
+LUKS-encrypted it cannot be rebooted remotely.
+
+Without a reboot (GPU is back, only Docker/Ollama is stale), re-run the step:
+`sudo systemctl restart joi-gpu-prepare && sudo systemctl start joi-api`.
 
 ---
 
