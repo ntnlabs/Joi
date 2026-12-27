@@ -797,6 +797,7 @@ seams; they slot in between steps.
 | 2026-12-16 | Tests live in the repository under `tests/`, never only in a scratch folder. |
 | 2026-12-22 | Mesh stops itself (exit 1, fresh start by systemd) when signal-cli can no longer be restarted, instead of running "healthy but useless". |
 | 2026-12-27 | A reboot prepares the machine, then Joi starts: a boot step waits until the expected number of GPUs (`JOI_GPU_COUNT`) is present and stable for 30 s (up to 6 min), refreshes Docker's GPU list and restarts Ollama; if it gives up, joi-api does not start. A GPU that disappears or appears while Joi runs is abnormal: she will tell the owner in one fixed message and stop with exit 78 (checked every 110 s; built after the external review). |
+| 2026-12-28 | Root tools never follow a symlink another user could have planted (joi-api runs as `joi`, which owns `/var/lib/joi`), and joi-setup saves each file in its one known-good state, whatever was there before: env file 640 root:joi (Joi reads it for her tamper check), policy 600 joi:joi, prompts 644, backups 600 root only. |
 
 ## Related Documents
 
