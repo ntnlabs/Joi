@@ -1,0 +1,16 @@
+[Unit]
+Description=Joi GPU preparation (wait for GPUs, refresh Docker GPU list, restart Ollama)
+After=docker.service nvidia-persistenced.service nvidia-cdi-refresh.service
+# Wants, not Requires: with Requires, a Docker restart (for example by an apt
+# upgrade) would stop this unit and, through the joi-api drop-in, joi-api too,
+# and nothing would start them again.
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/joi-api
+ExecStart=/opt/joi/execution/joi/scripts/joi-gpu-prepare
+TimeoutStartSec=600
+
+# No [Install] section: the joi-api drop-in pulls this unit in.

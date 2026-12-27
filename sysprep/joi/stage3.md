@@ -90,8 +90,14 @@ Install the systemd unit from the repo:
 
 ```bash
 cp /opt/joi/execution/joi/systemd/joi-api.service /etc/systemd/system/
+cp /opt/joi/execution/joi/systemd/joi-gpu-prepare.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/joi-api.service.d
+cp /opt/joi/execution/joi/systemd/joi-api.service.d/gpu-prepare.conf /etc/systemd/system/joi-api.service.d/
 systemctl daemon-reload
 ```
+
+`joi-gpu-prepare` waits for the GPUs before `joi-api` starts. Set `JOI_GPU_COUNT` in
+`/etc/default/joi-api` (for example 2 for the GTX 1650 plus the eGPU; 0 means no wait).
 
 Ensure Joi data dir ownership (usually already correct from stage 1):
 

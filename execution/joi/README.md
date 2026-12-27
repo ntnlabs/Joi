@@ -99,6 +99,21 @@ Default timezone is UTC when not set.
 | `JOI_SCHEDULER_INTERVAL` | 60 | Tick interval in seconds |
 | `JOI_SCHEDULER_STARTUP_DELAY` | 10 | Startup delay in seconds |
 
+### GPU
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `JOI_GPU_COUNT` | 0 | GPUs Joi must have at boot (0-8; 0 = no wait, no check) |
+| `JOI_GPU_WAIT_SECONDS` | 360 | Give up waiting for the GPUs after this long (1-480) |
+| `JOI_GPU_STABLE_SECONDS` | 30 | The GPU count must hold this long (1-120) |
+| `JOI_GPU_POLL_SECONDS` | 5 | Seconds between checks (1-30) |
+
+GPU preparation at boot: `joi-gpu-prepare.service` runs before `joi-api` (a drop-in makes
+`joi-api` require it). It waits until `JOI_GPU_COUNT` GPUs are listed and stable, refreshes
+Docker's GPU list, restarts the `ollama` container and checks the container sees the GPUs.
+If it gives up (exit 1) or a setting is bad (exit 2), `joi-api` does not start. This matters
+for a Thunderbolt eGPU dock that attaches minutes late after a reboot; see
+`sysprep/maintenance.md`, "eGPU Lost". Details: `joi-gpu-prepare --help`.
+
 ### Prompts
 | Variable | Default | Description |
 |----------|---------|-------------|

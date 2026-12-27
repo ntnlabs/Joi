@@ -218,8 +218,12 @@ systemctl restart chrony
 echo ""
 echo "[+] Installing joi-api systemd service..."
 ln -sf /opt/joi/execution/joi/systemd/joi-api.service /etc/systemd/system/joi-api.service
+ln -sf /opt/joi/execution/joi/systemd/joi-gpu-prepare.service /etc/systemd/system/joi-gpu-prepare.service
+mkdir -p /etc/systemd/system/joi-api.service.d
+ln -sf /opt/joi/execution/joi/systemd/joi-api.service.d/gpu-prepare.conf /etc/systemd/system/joi-api.service.d/gpu-prepare.conf
 systemctl daemon-reload
 systemctl enable joi-api
+echo "    Set JOI_GPU_COUNT in /etc/default/joi-api (GPUs Joi must have at boot)."
 
 ###########################################
 # DONE

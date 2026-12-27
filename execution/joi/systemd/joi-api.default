@@ -195,6 +195,19 @@ JOI_SCHEDULER_STARTUP_DELAY=10
 # anything else falls back to 2)
 #JOI_TAMPER_ALERT_DEADLINE_SECONDS=2
 
+# --- GPU ---
+# Boot preparation (joi-gpu-prepare.service): waits for the GPUs, refreshes
+# Docker's GPU list, restarts Ollama and checks it sees the GPUs.
+# Number of GPUs Joi must have, e.g. 2 for the GTX 1650 plus the eGPU.
+# 0 means no wait and no check.
+#JOI_GPU_COUNT=0
+# Give up after this many seconds (1-480)
+#JOI_GPU_WAIT_SECONDS=360
+# The GPU count must hold for this many seconds (1-120)
+#JOI_GPU_STABLE_SECONDS=30
+# Seconds between checks (1-30)
+#JOI_GPU_POLL_SECONDS=5
+
 # --- Prompts ---
 # Directory for per-user and per-group system prompts
 JOI_PROMPTS_DIR=/var/lib/joi/prompts
