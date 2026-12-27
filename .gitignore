@@ -5,6 +5,7 @@
 docs/
 reviews/
 .superpowers/
+review-*.md
 
 # Personal/private files
 CLAUDE.md
