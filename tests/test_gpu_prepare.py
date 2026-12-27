@@ -44,7 +44,10 @@ elif name == "docker":
     if sys.argv[1:3] == ["restart", "ollama"]:
         out("ollama\n", sc.get("docker_restart_rc", 0))
     if sys.argv[1:5] == ["exec", "ollama", "nvidia-smi", "-L"]:
-        out(*sc["docker_exec"])
+        text, rc, *slp = sc["docker_exec"]
+        if slp and slp[0]:
+            time.sleep(slp[0])  # one process: timeout kills the only pipe writer
+        out(text, rc)
 elif name == "systemctl":
     if sys.argv[1] == "cat":
         out("", sc.get("systemctl_cat_rc", 0))
@@ -225,6 +228,11 @@ check("docker_restart_fails -> exit 1, no exec", rc == 1 and not execed(calls), 
 # container missing GPU
 rc, out, calls, _ = run(base(docker_exec=[ONE, 0]))
 check("container_missing_gpu: exec lists 1 of 2 -> exit 1", rc == 1 and execed(calls), out)
+
+# container hang
+rc, out, calls, secs = run(base(docker_exec=["", 0, 30]))
+check("container_hang: docker exec sleeps 30 s -> exit 1 in < 16 s, giving up line",
+      rc == 1 and secs < 16 and "giving up" in out, f"{secs:.1f}s")
 
 # container error
 rc, out, calls, _ = run(base(docker_exec=[TWO, 1]))

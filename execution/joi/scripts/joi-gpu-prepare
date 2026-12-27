@@ -68,7 +68,13 @@ HELP
 }
 
 log() { printf 'joi-gpu-prepare: %s\n' "$*"; }
-now_ms() { date +%s%3N; }
+# Monotonic milliseconds (uptime): immune to clock steps by chrony at boot.
+now_ms() {
+    local up
+    read -r up _ </proc/uptime
+    up=${up/./}
+    printf '%s\n' "$((10#$up * 10))"
+}
 
 # Read setting $1 (default $2, range $3..$4) into the variable of the same name.
 setting() {
@@ -168,7 +174,7 @@ if ! docker restart "$CONTAINER" >/dev/null 2>&1; then
 fi
 
 if (( JOI_GPU_COUNT > 0 )); then
-    inside=$(docker exec "$CONTAINER" nvidia-smi -L 2>&1)
+    inside=$(timeout "$SMI_TIMEOUT" docker exec "$CONTAINER" nvidia-smi -L 2>&1)
     rc=$?
     if ! judge "$inside" "$rc"; then
         log "giving up: container $CONTAINER does not see the GPUs: expected $JOI_GPU_COUNT, found $FOUND (listing healthy: no)"
