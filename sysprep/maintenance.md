@@ -13,8 +13,10 @@ Order matters: Joi accepts both the old and the new mesh answers, mesh needs the
    `sudo cp /opt/joi/execution/joi/systemd/joi-gpu-prepare.service /etc/systemd/system/`,
    `sudo mkdir -p /etc/systemd/system/joi-api.service.d`,
    `sudo cp /opt/joi/execution/joi/systemd/joi-api.service.d/gpu-prepare.conf /etc/systemd/system/joi-api.service.d/`,
-   `sudo systemctl daemon-reload` (copying works for symlink installs too). Then
-   `sudo systemctl restart joi-api`. This first restart also runs the GPU preparation once (it
+   `sudo systemctl daemon-reload` (copying works for symlink installs too). If the update
+   changed `execution/joi/setup`, rebuild the settings tool (stage 3, section 4a):
+   `cd /opt/joi/execution/joi/setup && go build -o joi-setup . && sudo install -m 0755 joi-setup /opt/joi/bin/joi-setup`.
+   Then `sudo systemctl restart joi-api`. This first restart also runs the GPU preparation once (it
    restarts Ollama, and with `JOI_GPU_COUNT` set it waits for the GPUs, up to
    `JOI_GPU_WAIT_SECONDS`). Later restarts of joi-api do not re-run it. Check that replies still go out: send a message and see
    the answer arrive. While mesh is still the old version, Joi's log shows the legacy `ok` answer
