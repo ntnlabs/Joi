@@ -40,8 +40,10 @@ DESCRIPTION
     JOI_GPU_COUNT GPUs. Any other line (for example an "Unknown Error"
     message) makes the listing unhealthy and restarts the stable period.
 
-    All output goes to stdout, one "joi-gpu-prepare: ..." line per event.
-    GPU UUIDs are never logged.
+    Progress is logged to stdout, one "joi-gpu-prepare: ..." line per event;
+    bad usage and bad settings are reported on stderr. A give-up line says
+    why the last check failed (timeout, exit status, error line, too few
+    GPUs, or not yet stable). GPU UUIDs are never logged.
 
 ENVIRONMENT
     An empty value counts as unset.
@@ -110,12 +112,31 @@ judge() {
     (( FOUND >= JOI_GPU_COUNT ))
 }
 
+# Why a listing is not healthy, for the give-up line. $1 text, $2 rc,
+# $3 (optional) ms the listing has been healthy so far.
+why() {
+    local text=$1 rc=$2 healthy_ms=${3:-0} bad
+    if (( rc == 124 )); then
+        printf 'nvidia-smi timed out (%s s)' "$SMI_TIMEOUT"
+    elif (( rc != 0 )); then
+        printf 'nvidia-smi exit %s' "$rc"
+    elif bad=$(printf '%s\n' "$text" | grep -vE "$LINE_RE" | grep -m1 .); [[ -n $bad ]]; then
+        printf 'error line: %s' "$(printf '%s' "$bad" | sed -E 's/GPU-[0-9a-fA-F-]+/GPU-.../g' | cut -c1-120)"
+    elif (( FOUND < JOI_GPU_COUNT )); then
+        printf 'too few GPUs'
+    else
+        printf 'healthy for %s s, needs %s s' "$((healthy_ms / 1000))" "$JOI_GPU_STABLE_SECONDS"
+    fi
+}
+
 names() {
     printf '%s\n' "$1" | sed -nE 's/^GPU [0-9]+: (.*) \(UUID: .*\)$/\1/p' | paste -sd, - | sed 's/,/, /g'
 }
 
 LAST_OUT=
-if (( JOI_GPU_COUNT > 0 )); then
+if (( JOI_GPU_COUNT == 0 )); then
+    log "JOI_GPU_COUNT=0: not waiting for GPUs, no GPU checks"
+else
     log "waiting for $JOI_GPU_COUNT GPUs (up to $JOI_GPU_WAIT_SECONDS s, stable for $JOI_GPU_STABLE_SECONDS s)"
     start=$(now_ms)
     healthy_since=
@@ -133,7 +154,9 @@ if (( JOI_GPU_COUNT > 0 )); then
             healthy_since=
         fi
         if (( now - start >= JOI_GPU_WAIT_SECONDS * 1000 )); then
-            log "giving up after $JOI_GPU_WAIT_SECONDS s: expected $JOI_GPU_COUNT, found $FOUND (listing healthy: no)"
+            hms=0
+            [[ -z $healthy_since ]] || hms=$((now - healthy_since))
+            log "giving up after $(( (now - start) / 1000 )) s: expected $JOI_GPU_COUNT, found $FOUND ($(why "$LAST_OUT" "$rc" "$hms"))"
             exit 1
         fi
         sleep "$JOI_GPU_POLL_SECONDS"
@@ -177,7 +200,7 @@ if (( JOI_GPU_COUNT > 0 )); then
     inside=$(timeout "$SMI_TIMEOUT" docker exec "$CONTAINER" nvidia-smi -L 2>&1)
     rc=$?
     if ! judge "$inside" "$rc"; then
-        log "giving up: container $CONTAINER does not see the GPUs: expected $JOI_GPU_COUNT, found $FOUND (listing healthy: no)"
+        log "giving up: container $CONTAINER does not see the GPUs: expected $JOI_GPU_COUNT, found $FOUND ($(why "$inside" "$rc"))"
         exit 1
     fi
     log "container $CONTAINER sees $FOUND GPUs"

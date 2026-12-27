@@ -66,7 +66,7 @@ U2 = "GPU-00000000-0000-0000-0000-000000000002"
 L1 = f"GPU 0: NVIDIA GeForce GTX 1650 (UUID: {U1})\n"
 L2 = f"GPU 1: NVIDIA GeForce RTX 3080 (UUID: {U2})\n"
 TWO, ONE = L1 + L2, L1
-ERRLINE = "Unable to determine the device handle for GPU1: 0000:05:00.0: Unknown Error\n"
+ERRLINE = "Unable to determine the device handle for GPU1: 0000:00:00.0: Unknown Error\n"
 CDI2 = f"INFO Found 4 CDI devices\nnvidia.com/gpu=0\nnvidia.com/gpu={U1}\nnvidia.com/gpu={U2}\nnvidia.com/gpu=all\n"
 CDI1 = f"INFO Found 2 CDI devices\nnvidia.com/gpu=0\nnvidia.com/gpu={U1}\nnvidia.com/gpu=all\n"
 
@@ -242,7 +242,24 @@ check("container_exec_rc: exec exits 1 -> exit 1", rc == 1, out)
 rc, out, calls, _ = run(base())
 check("logs: no UUID in output", "GPU-0000" not in out and "joi-gpu-prepare:" in out)
 rc, out, calls, _ = run(base(timeline=[[0, TWO + ERRLINE, 0, 0]]), env={"JOI_GPU_WAIT_SECONDS": "2"})
-check("logs: no UUID in output on give-up", "GPU-0000" not in out)
+check("logs: no UUID in output on give-up", rc == 1 and "giving up" in out and "GPU-0000" not in out)
+
+# give-up reasons
+rc, out, calls, _ = run(base(timeline=[[0, "", 0, 30]]), env={"JOI_GPU_WAIT_SECONDS": "3"})
+check("reason: hung nvidia-smi -> 'timed out'", rc == 1 and "timed out" in out and "GPU-0000" not in out, out)
+bad = f"Unable to determine the device handle for {U2}: Unknown Error\n"
+rc, out, calls, _ = run(base(timeline=[[0, TWO + bad, 0, 0]]), env={"JOI_GPU_WAIT_SECONDS": "2"})
+check("reason: error line logged masked, no UUID",
+      rc == 1 and "error line: Unable to determine the device handle for GPU-...: Unknown Error" in out and "GPU-0000" not in out, out)
+rc, out, calls, _ = run(base(timeline=[[0, TWO, 3, 0]]), env={"JOI_GPU_WAIT_SECONDS": "2"})
+check("reason: nvidia-smi exit 3", rc == 1 and "nvidia-smi exit 3" in out, out)
+rc, out, calls, _ = run(base(), env={"JOI_GPU_STABLE_SECONDS": "10", "JOI_GPU_WAIT_SECONDS": "2"})
+check("reason: healthy but not stable at deadline -> 'healthy for' ... 'needs'",
+      rc == 1 and "healthy for" in out and "needs 10 s" in out and "expected 2, found 2" in out, out)
+rc, out, calls, _ = run(base(docker_exec=["", 0, 30]))
+check("reason: container hang -> 'timed out'", rc == 1 and "timed out" in out, out)
+rc, out, calls, _ = run(base(), env={"JOI_GPU_COUNT": "0"})
+check("count0: logs the 'not waiting' line", "not waiting for GPUs" in out, out)
 
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

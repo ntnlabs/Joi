@@ -301,6 +301,7 @@ cd /opt/joi/execution/joi/scripts
 - `docker exec ollama nvidia-smi` (GPU visible in container)
 - `curl http://127.0.0.1:11434/api/tags`
 - `curl http://127.0.0.1:8443/health`
+- `systemctl status joi-gpu-prepare` (active, exited)
 - `systemctl status joi-api`
 
 ## Notes

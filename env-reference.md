@@ -145,6 +145,15 @@ Prompts directory structure:
 | `JOI_SCHEDULER_STARTUP_DELAY` | `10` | Seconds to wait before first tick |
 | `JOI_TAMPER_ALERT_DEADLINE_SECONDS` | `2` | Seconds the tamper alert to the owner may delay the tamper stop (1-5; anything else falls back to 2) |
 
+### GPU (boot preparation, `joi-gpu-prepare`)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `JOI_GPU_COUNT` | `0` | GPUs expected at boot (0-8); 0 skips the wait and the GPU checks |
+| `JOI_GPU_WAIT_SECONDS` | `360` | Give up when the GPUs are not ready this long after the start (1-480) |
+| `JOI_GPU_STABLE_SECONDS` | `30` | The listing must stay healthy this long (1-120) |
+| `JOI_GPU_POLL_SECONDS` | `5` | Seconds between checks (1-30) |
+
 ---
 
 ## Mesh Signal Worker (`/etc/default/mesh-signal-worker`)
